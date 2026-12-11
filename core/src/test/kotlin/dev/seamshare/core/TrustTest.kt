@@ -39,6 +39,87 @@ class TrustTest {
     }
 
     @Test
+    fun takeRemovesAndReturnsTheGrant() {
+        g.grant("a", s)
+        assertArrayEquals(s, g.take("a"))
+        assertNull(g.peek("a"))
+        assertNull(g.take("a"))
+    }
+
+    @Test
+    fun takeOfExpiredGrantIsNull() {
+        g.grant("a", s)
+        clock.now += 120_001
+        assertNull(g.take("a"))
+    }
+
+    @Test
+    fun restorePutsGrantBackWithItsOriginalExpiry() {
+        g.grant("a", s)
+        clock.now += 100_000
+        val taken = g.take("a")!!
+        g.restore("a", taken)
+        assertArrayEquals(s, g.peek("a"))
+        clock.now += 20_000
+        assertArrayEquals(s, g.peek("a"))
+        clock.now += 1
+        assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun restoreNeverReplacesANewerGrant() {
+        g.grant("a", s)
+        val taken = g.take("a")!!
+        g.grant("a", s1)
+        g.restore("a", taken)
+        assertArrayEquals(s1, g.peek("a"))
+    }
+
+    @Test
+    fun restoreAfterANewerGrantWasTakenDoesNothing() {
+        g.grant("a", s)
+        val old = g.take("a")!!
+        g.grant("a", s1)
+        g.take("a")
+        g.restore("a", old)
+        assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun restoreOfAnExpiredGrantDoesNothing() {
+        g.grant("a", s)
+        val taken = g.take("a")!!
+        clock.now += 120_001
+        g.restore("a", taken)
+        assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun restoreWithoutTakeDoesNothing() {
+        g.restore("a", s)
+        assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun restoreWorksOnlyOncePerTake() {
+        g.grant("a", s)
+        val taken = g.take("a")!!
+        g.restore("a", taken)
+        g.consume("a")
+        g.restore("a", taken)
+        assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun consumeAlsoDiscardsATakenGrant() {
+        g.grant("a", s)
+        val taken = g.take("a")!!
+        g.consume("a")
+        g.restore("a", taken)
+        assertNull(g.peek("a"))
+    }
+
+    @Test
     fun limiterAllowsOnePerMinutePerDevice() {
         assertTrue(l.tryAcquire("a"))
         l.release()

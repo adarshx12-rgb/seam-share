@@ -7,6 +7,7 @@ import java.io.IOException
 import java.io.OutputStream
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 
 class InMemoryTrustStore : TrustStore {
     private val peers = LinkedHashMap<String, Peer>()
@@ -49,27 +50,52 @@ class ScriptedPrompter(@Volatile var answer: PairDecision?) : PairPrompter {
 
 /**
  * Records what it receives. Files are written into [dir]. [senders] and [metas] hold one entry per
- * [text] or [openFile] call, in call order. Set [failWrites] to make sink writes throw [IOException].
+ * [text] or [openFile] call, in call order; [failures] one per [failed] call.
+ * Switches: [failWrites] makes sink writes throw [IOException], [failOpen] makes [openFile] throw
+ * [IOException], [failText] makes [text] throw, and a non-null [textGate] makes [text] wait for it.
  */
 class RecordingInbox(private val dir: File) : Inbox {
     val texts: MutableList<String> = CopyOnWriteArrayList()
     val senders: MutableList<PeerInfo> = CopyOnWriteArrayList()
     val metas: MutableList<ItemMeta> = CopyOnWriteArrayList()
     val committed: MutableList<File> = CopyOnWriteArrayList()
+    val failures: MutableList<Pair<PeerInfo, ItemMeta>> = CopyOnWriteArrayList()
     private val abortCount = AtomicInteger()
-    private val failCount = AtomicInteger()
+    private val openCount = AtomicInteger()
+    private val textCalls = AtomicInteger()
+    private val openFailures = AtomicInteger()
     val aborted: Int get() = abortCount.get()
-    val failedCount: Int get() = failCount.get()
+    val failedCount: Int get() = failures.size
+
+    /** [text] calls started, including ones still waiting at [textGate]. */
+    val textsEntered: Int get() = textCalls.get()
+
+    /** Sinks opened but neither committed nor aborted yet. */
+    val unsettledSinks: Int get() = openCount.get() - committed.size - abortCount.get()
+
+    /** Every call of any kind, including ones that threw. */
+    val callCount: Int get() = textCalls.get() + openCount.get() + openFailures.get() + failures.size
 
     @Volatile var failWrites = false
+    @Volatile var failOpen = false
+    @Volatile var failText = false
+    @Volatile var textGate: CompletableDeferred<Unit>? = null
 
     override suspend fun text(from: PeerInfo, meta: ItemMeta, text: String) {
+        textCalls.incrementAndGet()
+        textGate?.await()
+        if (failText) throw IllegalStateException("inbox database unavailable")
         senders += from
         metas += meta
         texts += text
     }
 
     override fun openFile(from: PeerInfo, meta: ItemMeta): FileSink {
+        if (failOpen) {
+            openFailures.incrementAndGet()
+            throw IOException("No space left on device")
+        }
+        openCount.incrementAndGet()
         senders += from
         metas += meta
         val file = File.createTempFile("recv-", ".bin", dir)
@@ -104,6 +130,6 @@ class RecordingInbox(private val dir: File) : Inbox {
     }
 
     override fun failed(from: PeerInfo, meta: ItemMeta) {
-        failCount.incrementAndGet()
+        failures += from to meta
     }
 }

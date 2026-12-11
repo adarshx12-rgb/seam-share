@@ -25,27 +25,61 @@ class OnceGrants(private val clock: Clock) {
 
     private val grants = HashMap<String, Grant>()
 
+    /** Grants removed by [take] that [restore] may still put back, keyed by id. */
+    private val taken = HashMap<String, Grant>()
+
+    /** Replaces any earlier grant for [id], including one currently taken. */
     @Synchronized
     fun grant(id: String, secret: ByteArray) {
         grants[id] = Grant(secret, clock.nowMs())
+        taken.remove(id)
     }
 
     /** The grant's secret, or null if absent or expired. Does not use up the grant. */
     @Synchronized
     fun peek(id: String): ByteArray? {
         val g = grants[id] ?: return null
-        if (clock.nowMs() - g.at > TTL_MS) {
+        if (isExpired(g)) {
             grants.remove(id)
             return null
         }
         return g.secret
     }
 
-    /** Uses up the grant; call after a successful send. */
+    /**
+     * Atomically removes and returns the live grant's secret, or null if absent or expired. Of
+     * several concurrent callers at most one gets it. Give it back with [restore] if it went unused.
+     */
+    @Synchronized
+    fun take(id: String): ByteArray? {
+        taken.values.removeIf(::isExpired)
+        val g = grants.remove(id) ?: return null
+        if (isExpired(g)) return null
+        taken[id] = g
+        return g.secret
+    }
+
+    /**
+     * Puts back a grant removed by [take], with its original expiry. Does nothing if [id] was
+     * granted again (or [consume]d) since the take, if [secret] is not the taken grant's, if it
+     * was already restored, or if it has expired meanwhile.
+     */
+    @Synchronized
+    fun restore(id: String, secret: ByteArray) {
+        val g = taken[id] ?: return
+        if (!g.secret.contentEquals(secret)) return
+        taken.remove(id)
+        if (id !in grants && !isExpired(g)) grants[id] = g
+    }
+
+    /** Uses up the grant, including one currently taken (so it cannot be restored). */
     @Synchronized
     fun consume(id: String) {
         grants.remove(id)
+        taken.remove(id)
     }
+
+    private fun isExpired(g: Grant): Boolean = clock.nowMs() - g.at > TTL_MS
 
     companion object {
         const val TTL_MS = 120_000L

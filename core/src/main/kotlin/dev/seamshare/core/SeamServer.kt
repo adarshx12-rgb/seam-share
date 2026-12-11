@@ -18,7 +18,6 @@ import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.json.Json
 import java.nio.charset.CharacterCodingException
 import java.security.GeneralSecurityException
-import java.util.concurrent.ConcurrentHashMap
 
 /** Largest `/pair` request body accepted, in bytes. */
 internal const val MAX_PAIR_BODY = 8 * 1024
@@ -26,15 +25,17 @@ internal const val MAX_PAIR_BODY = 8 * 1024
 /** Longest device id or name accepted on the wire, in chars. */
 internal const val MAX_PEER_FIELD = 64
 
-/** The phone's HTTP endpoint for other phones: `POST /pair`. */
+/** The phone's HTTP endpoint for other phones: `POST /pair` and `POST /send`. */
 class SeamServer(private val self: PeerInfo, private val trust: TrustStore, private val once: OnceGrants,
-    private val limiter: PromptLimiter, private val prompter: PairPrompter, private val inbox: Inbox,
-    private val visibleToNew: () -> Boolean, private val clock: Clock) {
+    private val limiter: PromptLimiter, private val prompter: PairPrompter, inbox: Inbox,
+    private val visibleToNew: () -> Boolean, clock: Clock) {
 
     private var server: EmbeddedServer<*, *>? = null
 
     /** Names given at `/pair` by senders granted "just this once", keyed by id. */
-    private val onceNames = ConcurrentHashMap<String, String>()
+    private val onceNames = OnceNames(clock)
+
+    private val sendRoute = SendRoute(trust, once, onceNames, inbox, clock)
 
     /** Binds an ephemeral port on [host] and returns it. Throws if already started. */
     @Synchronized
@@ -43,6 +44,7 @@ class SeamServer(private val self: PeerInfo, private val trust: TrustStore, priv
         val s = embeddedServer(CIO, port = 0, host = host) {
             routing {
                 post("/pair") { handlePair(call) }
+                post("/send") { sendRoute.handle(call) }
             }
         }
         s.start(wait = false)
@@ -87,11 +89,13 @@ class SeamServer(private val self: PeerInfo, private val trust: TrustStore, priv
             null -> call.respond(HttpStatusCode.RequestTimeout)
             PairDecision.BLOCK -> {
                 trust.block(req.id, req.name)
+                once.consume(req.id) // a block beats any "just this once" given earlier
+                onceNames.drop(req.id)
                 call.answer(PairDecision.BLOCK, "")
             }
             PairDecision.ONCE -> {
                 once.grant(req.id, secret)
-                onceNames[req.id] = req.name
+                onceNames.put(req.id, req.name)
                 call.answer(PairDecision.ONCE, keys.publicKeyB64)
             }
             PairDecision.ALWAYS -> {
