@@ -612,6 +612,148 @@ class SendTest {
         )
     }
 
+    // ---- once-grants: one card of several items ----------------------------------------------
+
+    /** Sends [text] as one item of a card; [more] says another item of the same card follows. */
+    private fun sendCardItem(target: Endpoint, text: String, more: Boolean, key: ByteArray = secret, sender: SeamClient = client()) =
+        send(target, textMeta(text).copy(more = more), ItemBody.Text(text), key, sender)
+
+    private fun pairOnce(target: Endpoint): PairResult.Allowed {
+        prompter.answer = PairDecision.ONCE
+        return runBlocking { client().pair(target) } as PairResult.Allowed
+    }
+
+    @Test
+    fun onceGrantCoversEveryItemOfACard() {
+        val target = startServer()
+        val r = pairOnce(target)
+
+        assertEquals(SendResult.OK, sendCardItem(target, "one", more = true, key = r.secret))
+        assertEquals(SendResult.OK, sendCardItem(target, "two", more = true, key = r.secret))
+        assertEquals(SendResult.OK, sendCardItem(target, "three", more = false, key = r.secret))
+        assertEquals(SendResult.REJECTED, sendCardItem(target, "four", more = false, key = r.secret))
+
+        assertEquals(listOf("one", "two", "three"), inbox.texts)
+        assertEquals(List(3) { clientInfo }, inbox.senders) // every item keeps the name given at /pair
+        assertNull(once.peek(clientInfo.id))
+        assertNull(trust.get(clientInfo.id))
+    }
+
+    @Test
+    fun moreFromATrustedSenderChangesNothing() {
+        trustClient()
+        val onceSecret = ByteArray(32) { 5 }
+        once.grant(clientInfo.id, onceSecret)
+        val target = startServer()
+
+        assertEquals(SendResult.OK, sendCardItem(target, "a", more = true))
+        assertEquals(SendResult.OK, sendCardItem(target, "b", more = true))
+        assertArrayEquals(onceSecret, once.peek(clientInfo.id)) // the grant is untouched
+        assertEquals(SendResult.OK, sendCardItem(target, "c", more = false, key = onceSecret))
+        assertEquals(SendResult.REJECTED, sendCardItem(target, "d", more = false, key = onceSecret))
+
+        assertEquals(listOf("a", "b", "c"), inbox.texts)
+    }
+
+    @Test
+    fun aRenewedGrantExpires120sAfterTheLastItem() {
+        val target = startServer()
+        val r = pairOnce(target)
+        clock.now += 100_000
+
+        assertEquals(SendResult.OK, sendCardItem(target, "one", more = true, key = r.secret))
+        clock.now += OnceGrants.TTL_MS // past the original expiry, within the renewed one
+        assertEquals(SendResult.OK, sendCardItem(target, "two", more = true, key = r.secret))
+        clock.now += OnceGrants.TTL_MS + 1
+        assertEquals(SendResult.REJECTED, sendCardItem(target, "three", more = false, key = r.secret))
+
+        assertEquals(listOf("one", "two"), inbox.texts)
+        assertEquals(List(2) { clientInfo }, inbox.senders) // the name was kept past its first 120 s
+    }
+
+    @Test
+    fun aFailedMiddleItemRestoresTheGrantWithItsExpiry() {
+        val target = startServer()
+        val r = pairOnce(target)
+
+        assertEquals(SendResult.OK, sendCardItem(target, "one", more = true, key = r.secret))
+        clock.now += 50_000
+        inbox.failText = true
+        assertEquals(SendResult.FAILED, sendCardItem(target, "two", more = true, key = r.secret))
+        inbox.failText = false
+        clock.now += 69_000 // 119 s after the last successful item
+        assertEquals(SendResult.OK, sendCardItem(target, "three", more = false, key = r.secret))
+
+        assertEquals(listOf("one", "three"), inbox.texts)
+        assertEquals(List(2) { clientInfo }, inbox.senders)
+    }
+
+    @Test
+    fun aFailedItemDoesNotGiveTheGrantAFreshExpiry() {
+        val target = startServer()
+        val r = pairOnce(target)
+
+        assertEquals(SendResult.OK, sendCardItem(target, "one", more = true, key = r.secret))
+        clock.now += 50_000
+        inbox.failText = true
+        assertEquals(SendResult.FAILED, sendCardItem(target, "two", more = true, key = r.secret))
+        inbox.failText = false
+        clock.now += 70_001 // 120 s after the last successful item, though only 70 s after the failure
+
+        assertEquals(SendResult.REJECTED, sendCardItem(target, "three", more = false, key = r.secret))
+        assertEquals(listOf("one"), inbox.texts)
+    }
+
+    @Test
+    fun aOnceGrantCoversAtMostOneHundredItems() {
+        val target = startServer()
+        val r = pairOnce(target)
+        val c = client()
+
+        repeat(OnceGrants.MAX_ITEMS) { i ->
+            assertEquals(SendResult.OK, sendCardItem(target, "item $i", more = true, key = r.secret, sender = c), "item $i")
+        }
+        assertEquals(SendResult.REJECTED, sendCardItem(target, "item 100", more = true, key = r.secret, sender = c))
+
+        assertEquals(OnceGrants.MAX_ITEMS, inbox.texts.size)
+        assertNull(once.peek(clientInfo.id))
+    }
+
+    @Test
+    fun twoSimultaneousCardItemsUnderOneOnceGrant() = runBlocking {
+        once.grant(clientInfo.id, secret)
+        val gate = CompletableDeferred<Unit>()
+        inbox.textGate = gate
+        val target = startServer()
+        val c = client()
+        val more = textMeta("one").copy(more = true)
+
+        val a = async(Dispatchers.Default) { c.send(target, secret, more, ItemBody.Text("one")) }
+        val b = async(Dispatchers.Default) { c.send(target, secret, more, ItemBody.Text("one")) }
+        val firstDone = withTimeoutOrNull(5_000) { select { a.onAwait { it }; b.onAwait { it } } }
+        gate.complete(Unit)
+        val results = listOf(a.await(), b.await()).sorted()
+
+        assertEquals(SendResult.REJECTED, firstDone)
+        assertEquals(listOf(SendResult.OK, SendResult.REJECTED), results)
+        assertEquals(1, inbox.texts.size)
+        assertArrayEquals(secret, once.peek(clientInfo.id)) // renewed for the card's next item
+    }
+
+    @Test
+    fun itemMetaWithoutMoreDecodesAndMoreRoundTrips() {
+        val old = decodeOrNull("""{"kind":"FILE","name":"a","size":1,"mime":"x"}""".toByteArray(), ItemMeta.serializer())
+        assertEquals(ItemMeta(Kind.FILE, "a", 1, "x"), old)
+        assertEquals(false, old!!.more)
+
+        val withMore = ItemMeta(Kind.TEXT, "clipboard", 2, "text/plain", more = true)
+        val json = WireJson.encodeToString(ItemMeta.serializer(), withMore)
+        assertEquals(withMore, decodeOrNull(json.toByteArray(), ItemMeta.serializer()))
+        assertTrue("\"more\":true" in json, json)
+        // Senders that have no more to say put nothing new on the wire.
+        assertTrue("more" !in WireJson.encodeToString(ItemMeta.serializer(), withMore.copy(more = false)))
+    }
+
     // ---- a /pair claiming a trusted id -------------------------------------------------------
 
     @Test

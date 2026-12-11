@@ -214,6 +214,41 @@ class StageViewModelTest {
         assertFalse(vm.branchOpen.value)
     }
 
+    /** Pairs with a stranger answering [always] and sends [items]; returns what went on the wire. */
+    private fun shareWithNewAnswering(always: Boolean, vararg items: OutItem): List<ItemMeta> {
+        val stranger = NearbyDevice("n", "Newcomer", Endpoint("10.0.0.5", 4000), visible = true)
+        deps.nearbyFlow.value = listOf(stranger)
+        val vm = StageViewModel(deps)
+        vm.setCard(cardOf(items.toList()))
+        deps.pairResult = PairResult.Allowed(PeerInfo("n", "Newcomer"), ByteArray(32) { 3 }, always)
+        vm.shareWithNew(stranger)
+        vm.done()
+        return deps.sent.toList()
+    }
+
+    @Test
+    fun justThisOnceMarksEveryItemButTheLastAsHavingMore() {
+        val sent = shareWithNewAnswering(always = false, text("one"), file("two.pdf", 4), text("three"))
+        assertEquals(listOf(true, true, false), sent.map { it.more })
+        assertEquals(listOf("Text", "two.pdf", "Text"), sent.map { it.name })
+    }
+
+    @Test
+    fun justThisOnceWithOneItemSaysNoMore() {
+        val sent = shareWithNewAnswering(always = false, text("only"))
+        assertEquals(listOf(false), sent.map { it.more })
+    }
+
+    @Test
+    fun alwaysTrustAndTrustedSendsNeverSayMore() {
+        assertEquals(listOf(false, false), shareWithNewAnswering(always = true, text("one"), text("two")).map { it.more })
+        deps.sent.clear()
+        val vm = ready(text("a"), text("b"), text("c"))
+        vm.sendTo("b")
+        vm.done()
+        assertEquals(listOf(false, false, false), deps.sent.map { it.more })
+    }
+
     @Test
     fun anAnswerForAnotherIdIsDeclinedAndStoresNothing() {
         val stranger = NearbyDevice("n", "Newcomer", Endpoint("10.0.0.5", 4000), visible = true)

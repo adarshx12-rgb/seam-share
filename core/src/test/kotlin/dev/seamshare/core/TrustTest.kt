@@ -146,6 +146,94 @@ class TrustTest {
         assertNull(g.peek("a"))
     }
 
+    // ---- renew: one grant covers every item of a card -------------------------------------------
+
+    @Test
+    fun renewPutsTheTakenGrantBackWithAFreshExpiry() {
+        g.grant("a", s)
+        clock.now += 100_000
+        val taken = g.take("a")!!
+        assertTrue(g.renew("a", taken))
+        clock.now += 120_000
+        assertArrayEquals(s, g.peek("a"))
+        clock.now += 1
+        assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun renewWithAnotherSecretDoesNothing() {
+        g.grant("a", s)
+        val taken = g.take("a")!!
+        assertFalse(g.renew("a", s1))
+        assertNull(g.peek("a"))
+        g.restore("a", taken) // still the taken grant: it can be given back
+        assertArrayEquals(s, g.peek("a"))
+    }
+
+    @Test
+    fun renewWithoutTakeOrAfterSettleDoesNothing() {
+        assertFalse(g.renew("a", s))
+        g.grant("a", s)
+        val taken = g.take("a")!!
+        g.settle("a", taken)
+        assertFalse(g.renew("a", taken))
+        assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun renewNeverTouchesALiveGrant() {
+        g.grant("a", s)
+        g.take("a")
+        g.grant("a", s1)
+        assertFalse(g.renew("a", s1))
+        assertFalse(g.renew("a", s))
+        assertArrayEquals(s1, g.peek("a"))
+    }
+
+    @Test
+    fun renewAfterConsumeDoesNothing() {
+        g.grant("a", s)
+        val taken = g.take("a")!!
+        g.consume("a")
+        assertFalse(g.renew("a", taken))
+        assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun restoreAfterARenewKeepsTheRenewedExpiry() {
+        g.grant("a", s)
+        clock.now += 100_000
+        assertTrue(g.renew("a", g.take("a")!!))
+        clock.now += 50_000
+        g.restore("a", g.take("a")!!) // a failed item: not a fresh expiry
+        clock.now += 70_000
+        assertArrayEquals(s, g.peek("a"))
+        clock.now += 1
+        assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun aGrantCoversAtMostOneHundredItems() {
+        g.grant("a", s)
+        repeat(OnceGrants.MAX_ITEMS - 1) { i ->
+            assertTrue(g.renew("a", g.take("a")!!), "renewal ${i + 1}")
+        }
+        val last = g.take("a")!!
+        assertFalse(g.renew("a", last)) // the 100th item settles it
+        assertNull(g.peek("a"))
+        g.restore("a", last)
+        assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun aFreshGrantStartsANewCount() {
+        g.grant("a", s)
+        repeat(OnceGrants.MAX_ITEMS - 1) { assertTrue(g.renew("a", g.take("a")!!)) }
+        g.grant("a", s1)
+        repeat(OnceGrants.MAX_ITEMS - 1) { assertTrue(g.renew("a", g.take("a")!!)) }
+        assertFalse(g.renew("a", g.take("a")!!))
+    }
+
     @Test
     fun limiterAllowsOnePerMinutePerDevice() {
         assertTrue(l.tryAcquire("a"))

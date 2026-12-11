@@ -130,6 +130,16 @@ internal class OnceNames(private val clock: Clock) {
         return names[id]
     }
 
+    /**
+     * Keeps [entry]'s name for another [OnceGrants.TTL_MS], as its grant was renewed: unless a
+     * newer entry for [id] replaced it (one that merely aged out is put back).
+     */
+    @Synchronized
+    fun renew(id: String, entry: Entry) {
+        val now = names[id]
+        if (now == null || now === entry) names[id] = Entry(entry.name, clock.nowMs())
+    }
+
     /** Drops [id]'s entry, but only if it is still [entry]. */
     @Synchronized
     fun drop(id: String, entry: Entry) {
@@ -230,7 +240,10 @@ internal class SendRoute(
             return receive(call, body, from, req.meta)
                 .also { delivered = it == HttpStatusCode.OK }
         } finally {
-            if (delivered) {
+            if (delivered && req.meta.more && once.renew(req.id, taken)) {
+                // More of the same card follows: the grant lives on for 120 s, under the same name.
+                onceName?.let { onceNames.renew(req.id, it) }
+            } else if (delivered) {
                 once.settle(req.id, taken) // used up: do not keep its secret until it expires
                 onceName?.let { onceNames.drop(req.id, it) }
             } else {

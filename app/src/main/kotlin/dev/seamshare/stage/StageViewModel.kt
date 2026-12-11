@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.seamshare.core.ItemBody
+import dev.seamshare.core.ItemMeta
 import dev.seamshare.core.Kind
 import dev.seamshare.core.PairResult
 import dev.seamshare.core.Peer
@@ -132,7 +133,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
             pairMessage(result, device.name, cardReady = ready != null)?.let { _pairing.value = Pairing.Said(it) }
             if (result is PairResult.Allowed) {
                 if (result.always) _branchOpen.value = false // the new portal shows the send
-                if (ready != null) send(ready, device.id, device, result.secret)
+                if (ready != null) send(ready, device.id, device, result.secret, once = !result.always)
             }
             onDone(result)
         }
@@ -206,14 +207,15 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     fun sendTo(deviceId: String) {
         val ready = _card.value as? Card.Ready ?: return
         val device = portals.value.firstOrNull { it.device.id == deviceId }?.device
-        send(ready, deviceId, device, secret = null)
+        send(ready, deviceId, device, secret = null, once = false)
     }
 
     /**
      * Sends [ready] to [deviceId]: to [device] as known now (null: looked up again) with [secret]
-     * (null: the trusted secret, looked up again).
+     * (null: the trusted secret, looked up again). [once]: [secret] is a "just this once" grant,
+     * which covers the whole card only if every item but the last says more follows.
      */
-    private fun send(ready: Card.Ready, deviceId: String, device: NearbyDevice?, secret: ByteArray?) {
+    private fun send(ready: Card.Ready, deviceId: String, device: NearbyDevice?, secret: ByteArray?, once: Boolean) {
         if (_phase.value != SendPhase.Idle) return
         _phase.value = SendPhase.Sending(deviceId, 0f)
         target.value = device
@@ -224,7 +226,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
             val rows = Rows(deviceId, device?.name ?: "", ready.items)
             var anyFailed = true
             try {
-                anyFailed = deliver(deviceId, device, secret, ready.items, openable, rows)
+                anyFailed = deliver(deviceId, device, secret, once, ready.items, openable, rows)
             } catch (e: Exception) { // CancellationException included: the rows are still written
                 Log.w(TAG, "the send failed: ${e.javaClass.simpleName}")
             } finally {
@@ -264,6 +266,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         deviceId: String,
         pinned: NearbyDevice?,
         given: ByteArray?,
+        once: Boolean,
         items: List<OutItem>,
         openable: List<Boolean>,
         rows: Rows,
@@ -279,7 +282,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         var anyFailed = false
         items.forEachIndexed { i, item ->
             val result = if (!openable[i]) SendResult.FAILED else {
-                deps.send(device.endpoint, secret, item.meta, item.body) { sent, _ ->
+                deps.send(device.endpoint, secret, wireMeta(item.meta, i, items.size, once), item.body) { sent, _ ->
                     // On Ktor's writer coroutine: post to the main thread, at most once per 0.1 %.
                     val p = sendProgress(done, sent, item.meta.size, total)
                     val step = (p * 1000).toInt()
@@ -349,7 +352,14 @@ internal fun portalsOf(nearby: List<NearbyDevice>, known: List<Peer>, phase: Sen
 }
 
 /**
- * The whole card's progress: [doneBytes] of earlier items plus [sentInItem] of the current one
+ * The meta sent for item [index] of a card of [count]: under a "just this once" grant ([once])
+ * every item but the last says more follows, so the one grant covers the whole card.
+ */
+internal fun wireMeta(meta: ItemMeta, index: Int, count: Int, once: Boolean): ItemMeta =
+    meta.copy(more = once && index < count - 1)
+
+/**
+ * The whole card's progress:[doneBytes] of earlier items plus [sentInItem] of the current one
  * (capped at its [itemSize]; a text's request is a little bigger than its text) over [totalBytes].
  */
 internal fun sendProgress(doneBytes: Long, sentInItem: Long, itemSize: Long, totalBytes: Long): Float {

@@ -19,9 +19,13 @@ interface TrustStore {
     fun all(): List<Peer>
 }
 
-/** "Just this once" grants: each allows one send, within [TTL_MS] of being granted. Thread-safe. */
+/**
+ * "Just this once" grants: each allows one send, within [TTL_MS] of being granted, or one card of
+ * up to [MAX_ITEMS] items when each item but the last is followed by [renew]. Thread-safe.
+ */
 class OnceGrants(private val clock: Clock) {
-    private class Grant(val secret: ByteArray, val at: Long)
+    /** [items]: items already received under this grant. */
+    private class Grant(val secret: ByteArray, val at: Long, val items: Int = 0)
 
     private val grants = HashMap<String, Grant>()
 
@@ -81,6 +85,23 @@ class OnceGrants(private val clock: Clock) {
         if (taken[id]?.secret?.contentEquals(secret) == true) taken.remove(id)
     }
 
+    /**
+     * After an item of a card was received under a grant removed by [take], makes the same grant
+     * usable for the card's next item: put back with a fresh [TTL_MS]. True if renewed. A grant
+     * covers at most [MAX_ITEMS] items: the last one settles it instead (false). Like [settle],
+     * does nothing (false) if [secret] is not the taken grant's or [id] was granted or consumed
+     * since the take; never touches a live grant.
+     */
+    @Synchronized
+    fun renew(id: String, secret: ByteArray): Boolean {
+        val g = taken[id] ?: return false
+        if (!g.secret.contentEquals(secret)) return false
+        taken.remove(id)
+        if (g.items + 1 >= MAX_ITEMS || id in grants) return false
+        grants[id] = Grant(g.secret, clock.nowMs(), g.items + 1)
+        return true
+    }
+
     /** Uses up the grant, including one currently taken (so it cannot be restored). */
     @Synchronized
     fun consume(id: String) {
@@ -92,6 +113,9 @@ class OnceGrants(private val clock: Clock) {
 
     companion object {
         const val TTL_MS = 120_000L
+
+        /** Items one grant covers: it can be renewed at most `MAX_ITEMS - 1` times. */
+        const val MAX_ITEMS = 100
     }
 }
 
