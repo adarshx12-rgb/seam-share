@@ -1,8 +1,10 @@
 # SeamShare for iPhone: design (draft)
 
-Date: 2026-12-11. Status: draft, requested by the owner on 2026-12-11. Not
-yet approved: two questions at the end need the owner's answer before a plan
-is written. This is a separate app from the Android one, built after the
+Date: 2026-12-11. Status: parked. The owner confirmed on 2026-12-11 that
+they have neither an iPhone nor a Mac, so the app can be neither built nor
+tried on a device for now. This draft is kept for when that changes; the
+questions at the end stay open until then. The cosmos look and the
+text-selection menu entry described here carry over to the Android app. This is a separate app from the Android one, built after the
 Android build works. It speaks the same wire protocol, so an iPhone and an
 Android phone can share with each other.
 
