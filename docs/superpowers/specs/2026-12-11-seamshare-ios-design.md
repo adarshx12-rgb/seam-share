@@ -1,9 +1,13 @@
 # SeamShare for iPhone: design (draft)
 
-Date: 2026-12-11. Status: parked. The owner confirmed on 2026-12-11 that
-they have neither an iPhone nor a Mac, so the app can be neither built nor
-tried on a device for now. This draft is kept for when that changes; the
-questions at the end stay open until then. The cosmos look and the
+Date: 2026-12-11. Status: planned, to start once the Android build is
+ready. The owner has no Mac and no iPhone of their own, but can borrow a
+friend's iPhone at that point, and requires that an Android phone and an
+iPhone can share with each other in both directions. Building will use a
+cloud Mac (GitHub Actions for compiling, a rented Mac for simulator work);
+how the app gets onto the friend's iPhone (Apple's paid programme with
+TestFlight, or a free Apple ID with 7-day sideloading from Windows) is
+decided when work starts. The questions at the end stay open until then. The cosmos look and the
 text-selection menu entry described here carry over to the Android app. This is a separate app from the Android one, built after the
 Android build works. It speaks the same wire protocol, so an iPhone and an
 Android phone can share with each other.
