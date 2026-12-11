@@ -56,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerInputChange
@@ -81,10 +82,12 @@ import dev.seamshare.core.Kind
 import dev.seamshare.core.PortalSpot
 import dev.seamshare.core.pickPortal
 import dev.seamshare.net.NearbyDevice
+import dev.seamshare.ui.CosmosBackground
 import dev.seamshare.ui.Holo
 import dev.seamshare.ui.HoloCard
 import dev.seamshare.ui.PortalRing
 import dev.seamshare.ui.displayName
+import dev.seamshare.ui.rememberGrowIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -93,6 +96,12 @@ import kotlin.math.roundToInt
 
 /** Portals shown side by side before the row scrolls. */
 private const val MAX_FIXED_PORTALS = 4
+
+/**
+ * A flung card fades to this as it goes into the portal; the send then takes it off the Stage.
+ * Not quite gone, so a card whose send did not start is still seen.
+ */
+private const val FLOWN_ALPHA = 0.25f
 
 /** How long a failed send flashes before the Stage closes. */
 private const val FAILURE_FLASH_MS = 600L
@@ -172,13 +181,16 @@ fun StageScreen(
 
     val spots = remember { mutableStateMapOf<String, Spot>() }
     val scrimTaps = remember { MutableInteractionSource() }
+    val fadeIn = rememberGrowIn(Holo.STAGE_FADE_MS)
     Box(
         Modifier
             .fillMaxSize()
+            .graphicsLayer { alpha = fadeIn.value }
             .background(Holo.Glass) // edge to edge: under the system bars too
             // While a tool runs a stray tap must not throw its work away (Back stops the tool).
             .clickable(scrimTaps, indication = null, enabled = !sending && !toolRunning, onClick = onClose),
     ) {
+        CosmosBackground(count = Holo.STAGE_PARTICLES, maxAlpha = 0.25f) // a few faint particles behind the glass
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
             if (toolsOpen && !branchOpen) {
                 BackHandler { toolsOpen = false }
@@ -214,7 +226,10 @@ fun StageScreen(
                             tapped = tapped, onTapHandled = { tapped = null }, onFling = vm::sendTo,
                         )
                         ready.note?.takeIf { !sending }?.let {
-                            Text(it, color = Holo.Dim, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp).swallowTaps())
+                            Text(
+                                it, color = Holo.Caption, fontFamily = Holo.Mono, textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(top = 8.dp).swallowTaps(),
+                            )
                         }
                     }
                 }
@@ -383,6 +398,7 @@ private fun FlingCard(
     val density = LocalDensity.current.density
     val offset = remember(card) { Animatable(Offset.Zero, Offset.VectorConverter) }
     val shrink = remember(card) { Animatable(1f) }
+    val fade = remember(card) { Animatable(1f) }
     var restCentre by remember { mutableStateOf(Offset.Zero) }
     var flying by remember(card) { mutableStateOf(false) }
     val current by rememberUpdatedState(portals) // the gesture outlives recompositions
@@ -392,8 +408,12 @@ private fun FlingCard(
         val into = spots[target]?.takeIf { it.visible }?.centre ?: return false
         flying = true
         onFling(target)
-        scope.launch { launch { shrink.animateTo(0.1f, tween(250)) }; offset.animateTo(into - restCentre, tween(250)) }
-            .invokeOnCompletion { flying = false }
+        val glide = tween<Float>(Holo.CARD_INTO_PORTAL_MS)
+        scope.launch {
+            launch { shrink.animateTo(0.1f, glide) }
+            launch { fade.animateTo(FLOWN_ALPHA, glide) }
+            offset.animateTo(into - restCentre, tween(Holo.CARD_INTO_PORTAL_MS))
+        }.invokeOnCompletion { flying = false }
         return true
     }
 
@@ -438,6 +458,7 @@ private fun FlingCard(
             }
             .offset { IntOffset(offset.value.x.roundToInt(), offset.value.y.roundToInt()) }
             .scale(shrink.value)
+            .graphicsLayer { alpha = fade.value }
             .clickable(remember { MutableInteractionSource() }, indication = null) {}, // a tap on the card is not a scrim tap
     ) {
         HoloCard(Modifier.widthIn(max = 320.dp)) { CardFace(card) }
@@ -456,9 +477,9 @@ private fun CardFace(card: Card.Ready) {
         Text(card.label, color = Holo.Cyan, maxLines = if (big) 8 else 2, overflow = TextOverflow.Ellipsis)
         val result = card.result
         if (result != null) {
-            Text(result.caption, color = Holo.Dim, textAlign = TextAlign.Center)
+            Text(result.caption, color = Holo.Caption, fontFamily = Holo.Mono, textAlign = TextAlign.Center)
         } else if (one == null || one.text == null) {
-            Text(formatSize(card.items.sumOf { it.meta.size }), color = Holo.Dim)
+            Text(formatSize(card.items.sumOf { it.meta.size }), color = Holo.Caption, fontFamily = Holo.Mono)
         }
     }
 }

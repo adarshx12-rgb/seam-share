@@ -253,7 +253,7 @@ class ArrivalOverlay(
         cardView.removeAllViews()
 
         val headerRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        headerRow.addView(text(model.header, 13f).apply { alpha = 0.8f }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        headerRow.addView(caption(model.header, 13f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         stackBadge(count)?.let { badge ->
             headerRow.addView(text(badge, 12f).apply {
                 setPadding(dp(8f), dp(2f), dp(8f), dp(2f))
@@ -292,7 +292,7 @@ class ArrivalOverlay(
             cardView.addView(bodyView)
         }
         model.detail?.let {
-            cardView.addView(text(it, 13f).apply { alpha = 0.8f; maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
+            cardView.addView(caption(it, 13f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
         }
 
         if (model.linkButtons) {
@@ -304,8 +304,7 @@ class ArrivalOverlay(
             cardView.addView(buttons)
         }
 
-        val captionView = text(model.caption.orEmpty(), 12f).apply {
-            alpha = 0.8f
+        val captionView = caption(model.caption.orEmpty(), 12f).apply {
             visibility = if (model.caption != null) View.VISIBLE else View.GONE
             setPadding(0, dp(4f), 0, 0)
         }
@@ -328,6 +327,12 @@ class ArrivalOverlay(
         text = s
         setTextColor(Holo.Cyan.toArgb())
         setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+    }
+
+    /** Secondary text: the softer caption colour, monospace. */
+    private fun caption(s: String, sp: Float) = text(s, sp).apply {
+        setTextColor(Holo.Caption.toArgb())
+        typeface = Typeface.MONOSPACE
     }
 
     private fun body(s: String, maxLines: Int) = text(s, 15f).apply {
@@ -417,13 +422,14 @@ class ArrivalOverlay(
     private fun dp(v: Float): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, windowContext.resources.displayMetrics).toInt()
 
-    /** The portal: a flat ring that opens from the middle. */
+    /** The portal: a flat ring, with a soft glow, that opens from the middle. */
     private class PortalView(context: Context) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             color = Holo.Cyan.toArgb()
             strokeWidth = 2 * context.resources.displayMetrics.density
         }
+        private val glow = Paint(paint).apply { strokeWidth = paint.strokeWidth * 3 }
         private val oval = RectF()
 
         var openness = 0f
@@ -442,6 +448,8 @@ class ArrivalOverlay(
             val halfW = (width / 2f - inset) * openness
             val halfH = (height / 2f - inset) * openness
             oval.set(width / 2f - halfW, height / 2f - halfH, width / 2f + halfW, height / 2f + halfH)
+            glow.alpha = (255 * Holo.GLOW_ALPHA * openness).toInt()
+            canvas.drawOval(oval, glow)
             paint.alpha = (255 * openness).toInt()
             canvas.drawOval(oval, paint)
         }

@@ -52,6 +52,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -62,6 +63,7 @@ import dev.seamshare.core.PeerStatus
 import dev.seamshare.data.MAX_DEVICE_NAME
 import dev.seamshare.service.AppGraph
 import dev.seamshare.service.SeamService
+import dev.seamshare.ui.Holo
 import dev.seamshare.ui.displayName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -113,7 +115,12 @@ fun OnboardingScreen(graph: AppGraph, refreshKey: Int) {
 
     val layoutDirection = LocalLayoutDirection.current
     // System bars and cutouts; the keyboard is handled by imePadding below.
-    Scaffold(contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)) { padding ->
+    // See-through: the sky (MainActivity's CosmosBackground) shows behind the settings.
+    Scaffold(
+        containerColor = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onBackground,
+        contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout),
+    ) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().consumeWindowInsets(padding).imePadding(),
             // The insets on every side: status and navigation bars, and cutouts in landscape.
@@ -123,7 +130,7 @@ fun OnboardingScreen(graph: AppGraph, refreshKey: Int) {
                 top = padding.calculateTopPadding() + 16.dp, bottom = padding.calculateBottomPadding() + 16.dp,
             ),
         ) {
-            item { Text("SeamShare", style = MaterialTheme.typography.headlineMedium) }
+            item { Text("SeamShare", style = MaterialTheme.typography.headlineMedium, color = Holo.Cyan) }
             item { Spacer(Modifier.height(16.dp)) }
             item {
                 DeviceNameField(savedName) { name -> scope.launch { prefs.setDeviceName(name) } }
@@ -177,7 +184,7 @@ fun OnboardingScreen(graph: AppGraph, refreshKey: Int) {
                     Text(
                         if (Build.VERSION.SDK_INT >= API_LOCAL_NETWORK) "Allow drawing over other apps and local network access first."
                         else "Allow drawing over other apps first.",
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodySmall, color = Holo.Caption, fontFamily = Holo.Mono,
                     )
                 }
             }
@@ -231,13 +238,13 @@ private fun DeviceNameField(saved: String?, onSave: (String) -> Unit) {
 @Composable
 private fun Section(title: String) {
     Spacer(Modifier.height(20.dp))
-    Text(title, style = MaterialTheme.typography.titleMedium)
-    HorizontalDivider(Modifier.padding(vertical = 6.dp))
+    Text(title, style = MaterialTheme.typography.titleMedium, color = Holo.Cyan)
+    HorizontalDivider(Modifier.padding(vertical = 6.dp), color = Holo.Dim)
 }
 
 @Composable
 private fun Empty(text: String) {
-    Text(text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 6.dp))
+    Text(text, style = MaterialTheme.typography.bodySmall, color = Holo.Caption, fontFamily = Holo.Mono, modifier = Modifier.padding(vertical = 6.dp))
 }
 
 @Composable

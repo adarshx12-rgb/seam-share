@@ -1,6 +1,8 @@
 # SeamShare: design (v1, Android phone to phone)
 
-Date: 2026-12-11. Status: approved by the owner on 2026-12-11.
+Date: 2026-12-11 (approved by the owner the same day).
+
+Status: built, awaiting the two-phone check (docs/manual-checklist.md)
 
 ## Intent
 

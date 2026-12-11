@@ -18,10 +18,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -37,6 +39,7 @@ import dev.seamshare.net.NearbyDevice
 import dev.seamshare.ui.Holo
 import dev.seamshare.ui.PortalRing
 import dev.seamshare.ui.displayName
+import dev.seamshare.ui.rememberGrowIn
 
 /** Ends shown side by side before the fan scrolls. */
 internal const val MAX_FIXED_BRANCHES = 6
@@ -102,6 +105,7 @@ private fun Fan(
         val fan = branchFan(strangers.size, maxWidth.value, MIN_SLOT_DP)
         val slot = (fan.contentWidthDp / strangers.size).dp
         val scroll = rememberScrollState()
+        val grow by rememberGrowIn(Holo.BRANCH_GROW_MS)
         Canvas(Modifier.matchParentSize().clipToBounds()) {
             // From the node (the 84 dp column at the right end of the row above) down to each end.
             val origin = Offset(size.width - 42.dp.toPx(), 0f)
@@ -110,7 +114,7 @@ private fun Fan(
                 val lit = strangers[i].id == waitingOn || targetOf(phase) == strangers[i].id
                 drawLine(
                     color = if (lit) Holo.Cyan else Holo.Dim,
-                    start = origin, end = Offset(c.dp.toPx() - scroll.value, endY),
+                    start = origin, end = lerp(origin, Offset(c.dp.toPx() - scroll.value, endY), grow),
                     strokeWidth = (if (lit) 3 else 2).dp.toPx(),
                 )
             }

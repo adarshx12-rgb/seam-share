@@ -178,7 +178,7 @@ internal fun ShelfSheet(
                 when {
                     !loaded -> Box(Modifier.heightIn(min = 160.dp))
                     items.isEmpty() -> Text(
-                        "Nothing shared yet", color = Holo.Dim, textAlign = TextAlign.Center,
+                        "Nothing shared yet", color = Holo.Caption, textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp, horizontal = 24.dp),
                     )
                     else -> LazyColumn(Modifier.fillMaxWidth()) {
@@ -249,7 +249,7 @@ private fun ShelfRowView(
                 Text(row.title, color = Holo.Cyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 row.host?.let { Text(it, color = Holo.Cyan, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1) }
                 val details = listOfNotNull(row.subtitle, relativeTime(item.atMs, nowMs, zone, locale), row.size)
-                Text(details.joinToString(" · "), color = Holo.Dim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(details.joinToString(" · "), color = Holo.Caption, fontFamily = Holo.Mono, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (row.failed) Text("Failed", color = Holo.Alert, fontSize = 13.sp)
             }
         }

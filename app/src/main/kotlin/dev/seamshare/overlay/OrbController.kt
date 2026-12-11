@@ -498,9 +498,9 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
             refresh()
         }
 
-        /** Pulses only when lit, on screen and the screen is on; otherwise sits still. */
+        /** Pulses only when lit, on screen, the screen is on and animations are on; otherwise sits still. */
         private fun refresh() {
-            val run = !dimmed && screenOn && windowShown
+            val run = !dimmed && screenOn && windowShown && ValueAnimator.areAnimatorsEnabled()
             if (run && pulse == null) {
                 pulse = ValueAnimator.ofFloat(0f, 1f).apply {
                     duration = PULSE_HALF_MS

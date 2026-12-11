@@ -17,10 +17,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -33,6 +35,7 @@ import dev.seamshare.core.Tool
 import dev.seamshare.tools.toolLabel
 import dev.seamshare.ui.Holo
 import dev.seamshare.ui.PortalRing
+import dev.seamshare.ui.rememberGrowIn
 
 /** Narrowest slot an end gets (as in [BranchView]). */
 private const val TOOL_MIN_SLOT_DP = 56f
@@ -83,12 +86,13 @@ internal fun ToolsBranch(tools: List<Tool>, onPick: (Tool) -> Unit, onClose: () 
             val fan = branchFan(tools.size, maxWidth.value, TOOL_MIN_SLOT_DP)
             val slot = (fan.contentWidthDp / tools.size.coerceAtLeast(1)).dp
             val scroll = rememberScrollState()
+            val grow by rememberGrowIn(Holo.BRANCH_GROW_MS)
             Canvas(Modifier.matchParentSize().clipToBounds()) {
                 // From the node (the column left of the `New device` slot) down to each end.
                 val origin = Offset(size.width - (NODE_DP + NODE_DP / 2).dp.toPx(), 0f)
                 val endY = TOOL_END_Y_DP.dp.toPx() - TOOL_END_RING_DP.dp.toPx() / 2
                 fan.centresDp.forEach { c ->
-                    drawLine(Holo.Dim, start = origin, end = Offset(c.dp.toPx() - scroll.value, endY), strokeWidth = 2.dp.toPx())
+                    drawLine(Holo.Dim, start = origin, end = lerp(origin, Offset(c.dp.toPx() - scroll.value, endY), grow), strokeWidth = 2.dp.toPx())
                 }
             }
             Row(Modifier.horizontalScroll(scroll, enabled = fan.scrolls)) {
