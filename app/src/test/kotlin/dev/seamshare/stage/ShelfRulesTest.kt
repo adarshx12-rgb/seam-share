@@ -52,7 +52,7 @@ class ShelfRulesTest {
         val row = shelfRow(item(Kind.TEXT, Direction.RECEIVED, text = "‮evil\u0007\nsecond", peerName = "Ma‮lory"))
         assertEquals("↓", row.arrow)
         assertEquals("Received", row.arrowLabel)
-        assertEquals("�evil�", row.title)
+        assertEquals("evil", row.title)
         assertEquals("from Ma�lory", row.subtitle)
     }
 

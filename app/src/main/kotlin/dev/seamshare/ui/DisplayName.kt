@@ -34,9 +34,11 @@ fun displayName(raw: String): String {
 }
 
 /**
- * Received text made safe to SHOW (never to copy: the clipboard gets the original): control,
- * separator and bidirectional-override characters become U+FFFD, as in [displayName], except
- * newlines and tabs when [keepLines]. Nothing is cut.
+ * Received text made safe to SHOW (never to copy: the clipboard gets the original). Direction
+ * overrides, embeddings and isolates (U+202A–U+202E, U+2066–U+2069), control characters and
+ * lone surrogates are removed; the direction marks Hebrew and Arabic text needs (LRM, RLM, ALM)
+ * are kept. Line breaks: with [keepLines], `\n` and tabs stay and line or paragraph separators
+ * become `\n`; without it, each becomes a space, so words do not run together. Nothing is cut.
  */
 fun displayText(raw: String, keepLines: Boolean = false): String {
     val out = StringBuilder(raw.length)
@@ -44,8 +46,13 @@ fun displayText(raw: String, keepLines: Boolean = false): String {
     while (i < raw.length) {
         val cp = raw.codePointAt(i)
         i += Character.charCount(cp)
-        val kept = keepLines && (cp == '\n'.code || cp == '\t'.code)
-        out.appendCodePoint(if (!kept && isUnsafe(cp)) REPLACEMENT else cp)
+        when {
+            cp == '\n'.code || cp == '\t'.code -> out.appendCodePoint(if (keepLines) cp else ' '.code)
+            cp == 0x2028 || cp == 0x2029 -> out.append(if (keepLines) '\n' else ' ')
+            cp == '\r'.code -> if (!keepLines) out.append(' ') // a `\r\n` keeps its `\n`
+            isDirectionOverride(cp) || Character.isISOControl(cp) || isLoneSurrogate(cp) -> Unit
+            else -> out.appendCodePoint(cp)
+        }
     }
     return out.toString()
 }
@@ -53,22 +60,38 @@ fun displayText(raw: String, keepLines: Boolean = false): String {
 /**
  * A link's host as shown: always its END, which says where the link really goes. A non-ASCII
  * (IDN) host is shown in its ASCII `xn--` form, so a look-alike letter cannot pass for another;
- * anything outside printable ASCII left after that becomes U+FFFD. Longer than
- * [MAX_DISPLAY_HOST]: cut from the left, `…login.attacker.net`.
+ * a non-ASCII host that IDNA maps to plain ASCII instead (`ß` → `ss`) is shown as it came, its
+ * non-ASCII characters replaced, so the mapped name is never shown for it. Anything outside
+ * printable ASCII becomes U+FFFD. Longer than [MAX_DISPLAY_HOST]: cut from the left at a label
+ * boundary where there is one, `…attacker.net`.
  */
 fun displayHost(host: String): String {
-    val ascii = try {
-        IDN.toASCII(host, IDN.ALLOW_UNASSIGNED)
-    } catch (_: IllegalArgumentException) { // a label too long, or not a valid IDN
-        host
+    // Label by label, so a host with one `xn--` label cannot carry another label's mapped form.
+    val shown = host.split('.', '。', '．', '｡').joinToString(".") { label ->
+        val ascii = try {
+            IDN.toASCII(label, IDN.ALLOW_UNASSIGNED)
+        } catch (_: IllegalArgumentException) { // a label too long, or not a valid IDN
+            label
+        }
+        val mapped = label.any { it.code >= 0x80 } && !ascii.startsWith("xn--", ignoreCase = true)
+        if (mapped) label else ascii
     }
-    val safe = buildString(ascii.length) {
-        ascii.codePoints().forEach { cp -> append(if (cp in 0x21..0x7E) cp.toChar() else REPLACEMENT.toChar()) }
+    val safe = buildString(shown.length) {
+        shown.codePoints().forEach { cp -> append(if (cp in 0x21..0x7E) cp.toChar() else REPLACEMENT.toChar()) }
     }
-    return if (safe.length <= MAX_DISPLAY_HOST) safe else "…" + safe.takeLast(MAX_DISPLAY_HOST - 1)
+    if (safe.length <= MAX_DISPLAY_HOST) return safe
+    val tail = safe.takeLast(MAX_DISPLAY_HOST - 1)
+    val label = tail.indexOf('.')
+    return "…" + if (label in 0 until tail.length - 1) tail.substring(label + 1) else tail
 }
 
 private const val REPLACEMENT = 0xFFFD
+
+private fun isDirectionOverride(cp: Int): Boolean =
+    cp in 0x202A..0x202E || // LRE, RLE, PDF, LRO, RLO
+        cp in 0x2066..0x2069 // LRI, RLI, FSI, PDI
+
+private fun isLoneSurrogate(cp: Int): Boolean = Character.getType(cp) == Character.SURROGATE.toInt()
 
 private fun isUnsafe(cp: Int): Boolean =
     Character.isISOControl(cp) ||

@@ -140,20 +140,47 @@ class PairPromptRulesTest {
         assertEquals("Unlock to answer", n.bigText)
     }
 
+    @Test
+    fun blockOnlyWithAHintSaysUnlockToAnswerWhenCollapsedToo() {
+        val n = promptNotice(PeerInfo("p", "Pixel"), listOf(ALREADY_TRUSTED_HINT), blockOnly = true)
+        assertEquals("Already trusted — only allow after a reinstall", n.title)
+        assertEquals("Allow Pixel to share with this phone? · Unlock to answer", n.text)
+        assertEquals("Allow Pixel to share with this phone?\nUnlock to answer", n.bigText)
+    }
+
     // --- the throttle ---
 
     private var now = 1_000_000L
     private val throttle = PromptThrottle { now }
 
     @Test
-    fun the20sGapRunsFromTheEndOfThePreviousPrompt() {
+    fun the20sGapRunsFromTheEndOfAnUnansweredPrompt() {
         assertTrue(throttle.mayStart())
         now += 50_000 // a long prompt
-        throttle.ended(answered = true)
+        throttle.ended(answered = false)
         now += 19_999
         assertFalse(throttle.mayStart())
         now += 1
         assertTrue(throttle.mayStart())
+    }
+
+    @Test
+    fun afterAnAnsweredPromptTheNextMayShowAtOnce() {
+        throttle.ended(answered = false)
+        now += 5_000
+        throttle.ended(answered = true) // an answer also lifts the gap of an earlier unanswered one
+        assertTrue(throttle.mayStart())
+    }
+
+    @Test
+    fun anAnswerDoesNotLiftASilence() {
+        repeat(3) {
+            throttle.ended(answered = false)
+            now += 20_000
+        }
+        assertFalse(throttle.mayStart())
+        throttle.ended(answered = true) // a prompt cannot open meanwhile; even so, the silence stays
+        assertFalse(throttle.mayStart())
     }
 
     @Test

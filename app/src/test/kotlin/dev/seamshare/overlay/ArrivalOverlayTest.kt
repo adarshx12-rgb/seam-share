@@ -16,11 +16,19 @@ import android.widget.Button
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
 import dev.seamshare.core.Kind
+import dev.seamshare.core.Peer
+import dev.seamshare.core.PeerInfo
+import dev.seamshare.core.TrustStore
 import dev.seamshare.data.Direction
 import dev.seamshare.data.ShelfItem
 import dev.seamshare.data.ShelfState
 import dev.seamshare.stage.StageActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.android.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -116,15 +124,62 @@ class ArrivalOverlayTest {
         ev.recycle()
     }
 
+    /** Lays the card out [widthPx] wide, as a window would, so the swipe threshold has a width to work from. */
+    private fun measured(c: SwipeCard, widthPx: Int): SwipeCard {
+        c.measure(View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.AT_MOST))
+        c.layout(0, 0, widthPx, c.measuredHeight)
+        assertEquals(widthPx, c.width)
+        return c
+    }
+
+    private fun swipe(c: SwipeCard, dx: Float) {
+        touch(c, MotionEvent.ACTION_DOWN, 100f)
+        touch(c, MotionEvent.ACTION_MOVE, 100f + dx)
+        touch(c, MotionEvent.ACTION_UP, 100f + dx)
+    }
+
     @Test
-    fun aSidewaysSwipeRemovesTheCard() {
+    fun aSwipePastAThirdOfTheCardsWidthRemovesItAndAShorterOneDoesNot() {
         ShadowSettings.setCanDrawOverlays(true)
         overlay.show(text("x"))
-        val c = card()
-        touch(c, MotionEvent.ACTION_DOWN, 0f)
-        touch(c, MotionEvent.ACTION_MOVE, 2_000f)
-        touch(c, MotionEvent.ACTION_UP, 2_000f)
+        swipe(measured(card(), 900), 299f) // under a third of 900
+        looper.idle()
+        assertEquals(1, windows().size)
+        swipe(measured(card(), 900), -301f) // past a third, to the left
         assertTrue(windows().isEmpty())
+    }
+
+    @Test
+    fun anArrivalWhileAPairPromptCardIsUpGoesToTheNotification() {
+        ShadowSettings.setCanDrawOverlays(true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val prompter = PairPromptOverlay(
+            app, NoPeers, ui = Handler(Looper.getMainLooper()).asCoroutineDispatcher(), throttle = PromptThrottle { 0L },
+        )
+        try {
+            scope.launch { prompter.ask(PeerInfo("p", "Pixel")) }
+            val until = System.currentTimeMillis() + 5_000
+            while (!PairPromptOverlay.cardOnScreen()) {
+                check(System.currentTimeMillis() < until) { "timed out" }
+                looper.idle()
+                Thread.sleep(5) // the prompt reads the known phones on an IO thread first
+            }
+            assertFalse(overlay.show(text("hi"))) // the real call: the caller then posts the notification
+            assertTrue(windows().isEmpty())
+        } finally {
+            prompter.close()
+            looper.idle()
+            scope.cancel()
+        }
+    }
+
+    private object NoPeers : TrustStore {
+        override fun get(id: String): Peer? = null
+        override fun trust(id: String, name: String, secret: ByteArray) = error("unused")
+        override fun block(id: String, name: String) = error("unused")
+        override fun rename(id: String, name: String) = error("unused")
+        override fun forget(id: String) = error("unused")
+        override fun all(): List<Peer> = emptyList()
     }
 
     @Test

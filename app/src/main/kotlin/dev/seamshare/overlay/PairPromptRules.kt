@@ -75,11 +75,15 @@ internal fun promptForm(away: Boolean, canOverlay: Boolean, sdk: Int): PromptFor
 /** A request notification's text: [title] (a heads-up shows it and [text]), and all lines but the title in [bigText]. */
 internal data class PromptNotice(val title: String, val text: String?, val bigText: String?)
 
-/** The most important line first: a hint when there is one, then the question, then `Unlock to answer`. */
+/**
+ * The most important line first: a hint when there is one, then the question, then `Unlock to
+ * answer`. A `Block`-only notice says `Unlock to answer` in its collapsed text too.
+ */
 internal fun promptNotice(from: PeerInfo, hints: List<String>, blockOnly: Boolean): PromptNotice {
     val lines = hints.map(::hintLine) + promptQuestion(from) + listOfNotNull(UNLOCK_TO_ANSWER.takeIf { blockOnly })
     val rest = lines.drop(1)
-    return PromptNotice(lines.first(), rest.firstOrNull(), rest.takeIf { it.isNotEmpty() }?.joinToString("\n"))
+    val text = rest.firstOrNull()?.let { if (blockOnly && it != UNLOCK_TO_ANSWER) "$it · $UNLOCK_TO_ANSWER" else it }
+    return PromptNotice(lines.first(), text, rest.takeIf { it.isNotEmpty() }?.joinToString("\n"))
 }
 
 private fun hintLine(hint: String): String = when (hint) {
@@ -90,11 +94,12 @@ private fun hintLine(hint: String): String = when (hint) {
 
 /**
  * Keeps prompts from being used to wear the user down, whatever id they claim: at least [GAP_MS]
- * between the end of one prompt and the start of the next, and after [STREAK] prompts in a row
- * that ended without an answer within [STREAK_WINDOW_MS], none for [QUIET_MS]. Thread-safe.
+ * between the end of a prompt that went unanswered and the start of the next (after an answer
+ * the next may show at once), and after [STREAK] prompts in a row that ended without an answer
+ * within [STREAK_WINDOW_MS], none for [QUIET_MS]. Thread-safe.
  */
 class PromptThrottle(private val now: () -> Long) {
-    private var lastEnd: Long? = null
+    private var lastUnansweredEnd: Long? = null
     private var quietUntil: Long? = null
     private val unanswered = ArrayDeque<Long>()
 
@@ -103,18 +108,19 @@ class PromptThrottle(private val now: () -> Long) {
     fun mayStart(): Boolean {
         val t = now()
         if (quietUntil?.let { t < it } == true) return false
-        return lastEnd?.let { t - it >= GAP_MS } ?: true
+        return lastUnansweredEnd?.let { t - it >= GAP_MS } ?: true
     }
 
     /** A prompt that was allowed to open has closed, [answered] by a tap on an answer or not. */
     @Synchronized
     fun ended(answered: Boolean) {
         val t = now()
-        lastEnd = t
         if (answered) {
+            lastUnansweredEnd = null
             unanswered.clear()
             return
         }
+        lastUnansweredEnd = t
         unanswered.addLast(t)
         while (unanswered.size > STREAK) unanswered.removeFirst()
         if (unanswered.size == STREAK && t - unanswered.first() <= STREAK_WINDOW_MS) {

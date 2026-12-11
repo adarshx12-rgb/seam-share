@@ -39,4 +39,26 @@ class ArrivalNotifierTest {
         assertEquals("From Pixel", public!!.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
         assertNull(public.extras.getCharSequence(Notification.EXTRA_TEXT))
     }
+
+    private fun postedText(item: ShelfItem): String {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        ArrivalNotifier(app).show(item)
+        val posted = shadowOf(app.getSystemService(NotificationManager::class.java)).allNotifications.single()
+        return posted.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+    }
+
+    private val received = ShelfItem(
+        rowId = 8, direction = Direction.RECEIVED, peerId = "p", peerName = "Pixel", kind = Kind.TEXT,
+        name = "Text", size = 1, mime = "text/plain", text = "", uri = null, state = ShelfState.OK, atMs = 1_000,
+    )
+
+    @Test
+    fun aReceivedTextIsShownWithoutOverridesOrControls() {
+        assertEquals("pay to‏ now", postedText(received.copy(text = "pay‮ to\u0007‏ now\nsecond line")))
+    }
+
+    @Test
+    fun aReceivedLinkIsShownWithoutOverrides() {
+        assertEquals("https://a.example/gpj.exe", postedText(received.copy(kind = Kind.LINK, text = "  https://a.example/‮gpj.exe ")))
+    }
 }

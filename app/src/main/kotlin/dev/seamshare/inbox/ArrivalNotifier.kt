@@ -20,6 +20,7 @@ import dev.seamshare.data.ShelfItem
 import dev.seamshare.data.ShelfState
 import dev.seamshare.stage.StageActivity
 import dev.seamshare.ui.displayName
+import dev.seamshare.ui.displayText
 
 /**
  * Notifies about received items while nobody is looking at the phone: one notification per item,
@@ -91,11 +92,11 @@ class ArrivalNotifier(context: Context) {
 
         fun notificationId(rowId: Long): Int = FIRST_ID + (rowId % (Int.MAX_VALUE - FIRST_ID)).toInt()
 
-        /** The text's first line, the link, or the file name. */
+        /** The text's first line, the link, or the file name: peer-supplied, so made safe to show ([displayText]). */
         fun summary(item: ShelfItem): String = when (item.kind) {
-            Kind.TEXT -> item.text.orEmpty().lineSequence().first().cut(MAX_SUMMARY)
-            Kind.LINK -> item.text.orEmpty().cut(MAX_SUMMARY)
-            else -> item.name
+            Kind.TEXT -> displayText(item.text.orEmpty().take(MAX_SUMMARY + 1).lineSequence().first()).cut(MAX_SUMMARY)
+            Kind.LINK -> displayText(item.text.orEmpty().trim().take(MAX_SUMMARY + 1)).cut(MAX_SUMMARY)
+            else -> displayText(item.name)
         }
 
         /** At most [max] chars, never splitting a surrogate pair. */

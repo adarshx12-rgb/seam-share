@@ -93,6 +93,9 @@ private const val MAX_FIXED_PORTALS = 4
 /** How long a failed send flashes before the Stage closes. */
 private const val FAILURE_FLASH_MS = 600L
 
+/** How long a pairing outcome shows on the Stage. */
+private const val NOTICE_MS = 4_000L
+
 /** A portal's centre in root pixels, and whether that centre is on screen (not scrolled away). */
 private data class Spot(val centre: Offset, val visible: Boolean)
 
@@ -119,6 +122,19 @@ fun StageScreen(
     var confirmId by rememberSaveable { mutableStateOf<String?>(null) }
     val waiting = pairing is Pairing.Waiting
     val preparing by vm.preparing.collectAsState()
+
+    // A pairing outcome with no branch view to say it in: shown once, for a few seconds.
+    val notice by vm.notice.collectAsState()
+    var shownNotice by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(notice) {
+        shownNotice = notice ?: return@LaunchedEffect
+        vm.noticeShown()
+    }
+    LaunchedEffect(shownNotice) {
+        if (shownNotice == null) return@LaunchedEffect
+        delay(NOTICE_MS)
+        shownNotice = null
+    }
 
     /** A portal tapped with a card ready: the card flies into it as if flung. */
     var tapped by remember { mutableStateOf<String?>(null) }
@@ -176,6 +192,7 @@ fun StageScreen(
                     }
                 }
             }
+            if (!branchOpen) shownNotice?.let { Text(it, color = Holo.Cyan, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
             Row(Modifier.fillMaxWidth().swallowTaps(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 TextButton(onClick = onAddFiles, enabled = !sending && !waiting) {
                     Text("+ Files", color = if (sending || waiting) Holo.Dim else Holo.Cyan)

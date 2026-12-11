@@ -86,9 +86,7 @@ class ArrivalRulesTest {
         assertEquals("bank.example.com.secure-login.attacker.net", linkHost("https://bank.example.com.secure-login.attacker.net/"))
         val long = "bank.example.com." + "a".repeat(60) + ".secure-login.attacker.net"
         val shown = linkHost("https://$long/login")!!
-        assertEquals(64, shown.length)
-        assertTrue(shown.startsWith("…"))
-        assertTrue(shown.endsWith("a.secure-login.attacker.net"))
+        assertEquals("…secure-login.attacker.net", shown) // cut at a label boundary within 64 chars
     }
 
     @Test
@@ -102,9 +100,9 @@ class ArrivalRulesTest {
     @Test
     fun receivedTextIsShownWithoutBidiOrControlCharactersButKeepsItsLines() {
         val card = arrivalCard(item(Kind.TEXT, "pay‮to\u0007\n\tnow"))
-        assertEquals("pay�to�\n\tnow", card.body)
+        assertEquals("payto\n\tnow", card.body)
         val link = arrivalCard(item(Kind.LINK, "https://a.example/‮gpj.exe"))
-        assertEquals("https://a.example/�gpj.exe", link.detail)
+        assertEquals("https://a.example/gpj.exe", link.detail)
         assertEquals("https://a.example/‮gpj.exe", link.copyText) // the clipboard keeps the original
     }
 

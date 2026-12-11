@@ -19,6 +19,8 @@ import dev.seamshare.data.ShelfState
 import dev.seamshare.net.NearbyDevice
 import dev.seamshare.ui.displayName
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -128,7 +130,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
      * [ShelfEvent.FileGone]. Ignored once a send has started.
      */
     fun resend(item: ShelfItem) {
-        if (_phase.value != SendPhase.Idle) return
+        if (cardFixed()) return
         val textual = item.kind == Kind.TEXT || item.kind == Kind.LINK
         val text = item.text
         val uri = item.uri
@@ -162,8 +164,25 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
 
     private val main = Handler(Looper.getMainLooper())
 
-    /** A launch (a share, the orb) may replace the card: not once a send has started. */
-    fun acceptsLaunch(): Boolean = _phase.value == SendPhase.Idle
+    /**
+     * A launch (a share, the orb) may replace the card: not once a send has started, nor while a
+     * pairing attempt waits for its answer (the card the user confirmed it for stays).
+     */
+    fun acceptsLaunch(): Boolean = !cardFixed()
+
+    private fun cardFixed(): Boolean = _phase.value != SendPhase.Idle || _pairing.value is Pairing.Waiting
+
+    private val _notice = MutableStateFlow<String?>(null)
+
+    /** A pairing outcome to show once on the Stage itself (the branch view is closed), until [noticeShown]. */
+    val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    fun noticeShown() {
+        _notice.value = null
+    }
+
+    /** The outcome of an attempt that ended while the Stage was away: shown when it comes back. */
+    private var heldNotice: String? = null
 
     /** Nothing was asked of this view model yet: a Stage restored after process death starts over. */
     fun isUntouched(): Boolean =
@@ -185,19 +204,24 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     /** The Stage came back to the screen ([present]) or was left: an answer arriving meanwhile sends nothing. */
     fun setStagePresent(present: Boolean) {
         stagePresent = present
+        if (present) heldNotice?.let { _notice.value = it; heldNotice = null }
     }
 
     /**
-     * Asks [device] to pair, then on `Allowed` sends the current card with the returned secret
-     * (storing the peer first when the answer is `Always trust`). One attempt at a time; none
-     * while a send runs. Once started it runs to its result in [StageDeps.scope], like a send:
-     * leaving the Stage does not cancel it, so both phones agree. If the Stage was left when the
-     * result comes, an `Always trust` answer is still stored and nothing is sent. A store that
-     * fails says `Couldn't save <name>` and sends nothing. [pairing] follows it; [onDone] gets the
-     * result on the main thread (an answer for another id counts as `Refused`).
+     * Asks [device] to pair, then on `Allowed` sends the card the user confirmed it for (the card
+     * now) with the returned secret, storing the peer first when the answer is `Always trust`. One
+     * attempt at a time; none while a send runs; while it waits, no launch replaces the card. Once
+     * started it runs to its result in [StageDeps.scope], like a send: leaving the Stage does not
+     * cancel it, so both phones agree. The card is sent only if it is still that card and the
+     * Stage is on screen; otherwise nothing is sent (an `Always trust` answer is still stored, a
+     * "just this once" secret is dropped) and it says `Paired with <name>` or `Allowed once`. An
+     * outcome reached while the Stage was away is shown once when it returns, with the branch view
+     * closed. A store that fails says `Couldn't save <name>` and sends nothing. [pairing] follows
+     * it; [onDone] gets the result on the main thread (an answer for another id counts as `Refused`).
      */
     fun shareWithNew(device: NearbyDevice, onDone: (PairResult) -> Unit = {}) {
         if (pairJob?.isActive == true || _phase.value != SendPhase.Idle) return
+        val confirmed = _card.value as? Card.Ready
         _pairing.value = Pairing.Waiting(device)
         pairJob = deps.scope.launch {
             var result: PairResult = PairResult.Unreachable
@@ -210,26 +234,38 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
             } finally {
                 val r = result
                 val ok = stored
-                main.post { finishPairing(device, r, ok, onDone) }
+                main.post { finishPairing(device, r, ok, confirmed, onDone) }
             }
         }
     }
 
-    /** Main thread: the attempt with [device] ended with [result]; [stored] is false if `Always trust` could not be saved. */
-    private fun finishPairing(device: NearbyDevice, result: PairResult, stored: Boolean, onDone: (PairResult) -> Unit) {
+    /**
+     * Main thread: the attempt with [device], confirmed for [confirmed], ended with [result];
+     * [stored] is false if `Always trust` could not be saved.
+     */
+    private fun finishPairing(device: NearbyDevice, result: PairResult, stored: Boolean, confirmed: Card.Ready?, onDone: (PairResult) -> Unit) {
         if (_pairing.value == Pairing.Waiting(device)) _pairing.value = Pairing.Idle
-        val ready = _card.value as? Card.Ready
-        when {
-            !stagePresent -> Unit // left meanwhile: a "just this once" secret is dropped, nothing is sent
-            !stored -> _pairing.value = Pairing.Said("Couldn't save ${displayName(device.name)}")
-            else -> {
-                pairMessage(result, device.name, cardReady = ready != null)?.let { _pairing.value = Pairing.Said(it) }
-                if (result is PairResult.Allowed) {
-                    if (result.always) _branchOpen.value = false // the new portal shows the send
-                    if (ready != null) send(ready, device.id, device, result.secret, once = !result.always)
-                }
+        val allowed = (result as? PairResult.Allowed)?.takeIf { stored }
+        val current = _card.value as? Card.Ready
+        // Only the very card the user said `Share` for, and only while the Stage is on screen.
+        val toSend = current?.takeIf { allowed != null && stagePresent && it === confirmed }
+        val name = displayName(device.name)
+        val message = when {
+            !stored -> "Couldn't save $name"
+            allowed != null && toSend == null -> if (allowed.always) "Paired with $name" else "Allowed once"
+            else -> pairMessage(result, device.name, cardReady = current != null)
+        }
+        if (!stagePresent) {
+            _branchOpen.value = false // the Stage comes back to its portals, and says what happened once
+            heldNotice = message
+        } else {
+            if (allowed?.always == true) _branchOpen.value = false // the new portal shows (the send)
+            message?.let {
+                _pairing.value = Pairing.Said(it)
+                if (!_branchOpen.value) _notice.value = it // no branch view to say it in
             }
         }
+        if (toSend != null && allowed != null) send(toSend, device.id, device, allowed.secret, once = !allowed.always)
         onDone(result)
     }
 
@@ -286,7 +322,10 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
             // A cancelled load interrupts the thread, which stops a copy between chunks, and closes
             // what the copy reads, which wakes a read blocked on a pipe or a stalled provider.
             val closer = StreamCloser()
-            val watcher = launch(deps.io) {
+            // Started atomically: a cancellation that comes before the watcher was dispatched still
+            // runs its body, and so its `finally`, so a blocked read is always woken.
+            @OptIn(DelicateCoroutinesApi::class)
+            val watcher = launch(deps.io, start = CoroutineStart.ATOMIC) {
                 try {
                     awaitCancellation()
                 } finally {
@@ -299,7 +338,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
                 } finally {
                     watcher.cancel()
                 }
-                if (gen == generation && _phase.value == SendPhase.Idle && accept(built!!)) {
+                if (gen == generation && !cardFixed() && accept(built!!)) {
                     setCard(built!!)
                     taken = true
                 }

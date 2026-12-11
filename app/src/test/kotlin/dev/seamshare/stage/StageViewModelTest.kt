@@ -18,9 +18,9 @@ import dev.seamshare.data.ShelfItem
 import dev.seamshare.data.ShelfState
 import dev.seamshare.net.NearbyDevice
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
@@ -40,6 +40,8 @@ import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingDeque
+import kotlin.coroutines.CoroutineContext
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -100,8 +102,27 @@ class StageViewModelTest {
 
         /** The test's own threads: shut down after each test, so none can outlive a failure. */
         val threads: ExecutorService = Executors.newCachedThreadPool { r -> Thread(r, "stage-test").apply { isDaemon = true } }
-        override val io = threads.asCoroutineDispatcher()
+        override val io = ManualDispatcher(threads)
         override val scope = CoroutineScope(SupervisorJob() + io)
+    }
+
+    /** Runs blocks on [pool]; while [held], queues them instead, for the test to run in the order it picks. */
+    class ManualDispatcher(private val pool: ExecutorService) : CoroutineDispatcher() {
+        private val queue = LinkedBlockingDeque<Runnable>()
+        @Volatile var held = false
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (held) queue.addLast(block) else pool.execute(block)
+        }
+
+        /** Runs the block queued last. */
+        fun runLast() = pool.execute(queue.pollLast() ?: error("nothing queued"))
+
+        /** Stops holding and runs everything queued, oldest first. */
+        fun release() {
+            held = false
+            while (true) pool.execute(queue.pollFirst() ?: return)
+        }
     }
 
     private val deps = FakeDeps()
@@ -184,6 +205,20 @@ class StageViewModelTest {
         vm.load { fresh } // cancels the first load
         idleUntil { blocked.closed && vm.card.value === fresh }
         assertFalse(vm.preparing.value)
+    }
+
+    @Test
+    fun aLoadCancelledBeforeItsWatcherRanStillWakesTheBlockedRead() {
+        val vm = StageViewModel(deps)
+        val blocked = BlockingStream()
+        deps.io.held = true
+        vm.load { OutgoingCache.copyFrom(context, { blocked })?.let { cardOf(emptyList()) } ?: Card.Unreadable("x") }
+        deps.io.runLast() // the build only: it blocks reading, while nothing else of the load has run
+        assertTrue(blocked.reading.await(5, TimeUnit.SECONDS))
+        val fresh = cardOf(listOf(text("new")))
+        vm.load { fresh } // cancels the first load before anything else of it was dispatched
+        deps.io.release()
+        idleUntil { blocked.closed && vm.card.value === fresh }
     }
 
     @Test
@@ -397,6 +432,68 @@ class StageViewModelTest {
         assertEquals(listOf("n"), deps.trustCalls.toList())
         assertTrue(deps.sent.isEmpty())
         assertSame(SendPhase.Idle, vm.phase.value)
+    }
+
+    @Test
+    fun anAllowedAnswerNeverSendsACardOtherThanTheOneConfirmed() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Allowed(PeerInfo("n", "Newcomer"), ByteArray(32) { 3 }, always = true))
+        vm.setCard(cardOf(listOf(text("something else")))) // e.g. a build that finished meanwhile
+        answer(vm, gate)
+        assertTrue(deps.sent.isEmpty())
+        assertSame(SendPhase.Idle, vm.phase.value)
+        assertEquals(PeerStatus.TRUSTED, deps.peer("n")?.status) // `Always trust` is still stored
+        assertFalse(vm.branchOpen.value) // the new portal is on the Stage
+        assertEquals("Paired with Newcomer", vm.notice.value)
+    }
+
+    @Test
+    fun aJustThisOnceAnswerForAnotherCardSaysAllowedOnceAndDropsTheSecret() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Allowed(PeerInfo("n", "Newcomer"), ByteArray(32) { 3 }, always = false))
+        vm.setCard(cardOf(listOf(text("something else"))))
+        answer(vm, gate)
+        assertTrue(deps.sent.isEmpty())
+        assertTrue(deps.trustCalls.isEmpty())
+        assertEquals(Pairing.Said("Allowed once"), vm.pairing.value)
+    }
+
+    @Test
+    fun whileAnAttemptWaitsNoLaunchReplacesTheConfirmedCard() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Allowed(PeerInfo("n", "Newcomer"), ByteArray(32) { 3 }, always = true))
+        assertFalse(vm.acceptsLaunch())
+        val late = OutgoingCache.copyFrom(context, { ByteArrayInputStream(ByteArray(3)) })!!
+        val shared = cardOf(listOf(OutItem(ItemMeta(Kind.FILE, "x", 3, "application/pdf"), ItemBody.Stream(CachedFile(late)), null, "u")))
+        val confirmed = vm.card.value
+        vm.load { shared } // a share arriving meanwhile
+        idleUntil { !vm.preparing.value && !late.exists() } // released, not shown
+        assertSame(confirmed, vm.card.value)
+        answer(vm, gate)
+        vm.done()
+        assertEquals(listOf("hi"), deps.rows.map { it.text })
+    }
+
+    @Test
+    fun anOutcomeReachedWhileAwayIsShownOnceOnReturnWithTheBranchClosed() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Refused)
+        vm.setStagePresent(false)
+        answer(vm, gate)
+        assertNull(vm.notice.value) // nobody is looking yet
+        assertFalse(vm.branchOpen.value)
+        vm.setStagePresent(true)
+        assertEquals("Newcomer declined", vm.notice.value)
+        vm.noticeShown()
+        vm.setStagePresent(false)
+        vm.setStagePresent(true)
+        assertNull(vm.notice.value) // once
+    }
+
+    @Test
+    fun alwaysTrustWhileAwaySaysPairedOnReturn() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Allowed(PeerInfo("n", "Newcomer"), ByteArray(32) { 3 }, always = true))
+        vm.setStagePresent(false)
+        answer(vm, gate)
+        vm.setStagePresent(true)
+        assertEquals("Paired with Newcomer", vm.notice.value)
+        assertTrue(deps.sent.isEmpty())
     }
 
     @Test

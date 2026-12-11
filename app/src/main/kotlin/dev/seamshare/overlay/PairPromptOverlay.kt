@@ -72,6 +72,8 @@ class PairPromptOverlay(
     private val ui: CoroutineContext = Dispatchers.Main.immediate,
     /** Process-wide by default, so a restarted service does not reset it. */
     private val throttle: PromptThrottle = sharedThrottle,
+    /** The Android version the prompt's form is chosen for (see [promptForm]); a parameter for tests. */
+    private val sdk: Int = Build.VERSION.SDK_INT,
 ) : PairPrompter {
     private val app = context.applicationContext
     private val notifications = app.getSystemService(NotificationManager::class.java)
@@ -100,6 +102,9 @@ class PairPromptOverlay(
         var arm: Runnable? = null
         var screenOff: BroadcastReceiver? = null
         var userPresent: BroadcastReceiver? = null
+
+        /** Android 10–11: a full notification is up on an unlocked phone; a lock takes its `Allow` actions. */
+        var noticeScreenOff: BroadcastReceiver? = null
         var intents: List<PendingIntent> = emptyList()
     }
 
@@ -153,7 +158,7 @@ class PairPromptOverlay(
     /** Main thread. */
     private fun show(request: Request) {
         if (request.answer.isCompleted) return
-        val form = promptForm(phoneIsAway(app), Settings.canDrawOverlays(app), Build.VERSION.SDK_INT)
+        val form = promptForm(phoneIsAway(app), Settings.canDrawOverlays(app), sdk)
         if (form == PromptForm.CARD && showCard(request)) return
         notify(request)
     }
@@ -162,6 +167,7 @@ class PairPromptOverlay(
     private fun remove(request: Request) {
         removeCard(request)
         stopWatchingUnlock(request)
+        stopWatchingNoticeScreen(request)
         cancelNotification(request)
     }
 
@@ -175,16 +181,16 @@ class PairPromptOverlay(
 
     /**
      * A `Block`-only notification is up (a locked Android 10–11 phone): when the phone is unlocked
-     * while the request is still open, the question moves to the card, with all three answers.
+     * while the request is still open, the question moves to the card, with all three answers; if
+     * the card cannot be shown, the notification is posted again with all three.
      */
     private fun watchUnlock(request: Request) {
         if (request.userPresent != null) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (request.answer.isCompleted || request.card != null) return
-                if (!showCard(request)) return // no overlay: the notification stays
                 stopWatchingUnlock(request)
-                cancelNotification(request)
+                if (showCard(request)) cancelNotification(request) else notify(request)
             }
         }
         val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
@@ -199,6 +205,34 @@ class PairPromptOverlay(
     private fun stopWatchingUnlock(request: Request) {
         request.userPresent?.let { app.unregisterReceiver(it) }
         request.userPresent = null
+    }
+
+    /**
+     * A full notification is up on an unlocked Android 10–11 phone (the overlay could not be
+     * shown): Android cannot ask for an unlock before its `Allow` actions, so when the screen goes
+     * off it is posted again in the `Block`-only form.
+     */
+    private fun watchNoticeScreen(request: Request) {
+        if (request.noticeScreenOff != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                stopWatchingNoticeScreen(request)
+                if (request.answer.isCompleted || request.card != null) return
+                notify(request)
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            app.registerReceiver(receiver, filter)
+        }
+        request.noticeScreenOff = receiver
+    }
+
+    private fun stopWatchingNoticeScreen(request: Request) {
+        request.noticeScreenOff?.let { app.unregisterReceiver(it) }
+        request.noticeScreenOff = null
     }
 
     // --- the card (unlocked, screen on) ---
@@ -329,9 +363,11 @@ class PairPromptOverlay(
 
     // --- the notification (locked, screen off, or no overlay permission) ---
 
+    /** Posts (or posts again, replacing) the request's notification in the form that fits now. */
     private fun notify(request: Request) {
-        val blockOnly = promptForm(phoneIsAway(app), canOverlay = false, Build.VERSION.SDK_INT) == PromptForm.NOTIFICATION_BLOCK_ONLY
+        val blockOnly = promptForm(phoneIsAway(app), canOverlay = false, sdk) == PromptForm.NOTIFICATION_BLOCK_ONLY
         if (blockOnly) watchUnlock(request) // even without notifications, unlocking brings the card
+        else if (sdk < Build.VERSION_CODES.S) watchNoticeScreen(request) // a lock must take the `Allow` actions
         if (!canNotify()) {
             Log.i(TAG, "notifications are off: the request goes unanswered")
             return
@@ -353,7 +389,10 @@ class PairPromptOverlay(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setAuthenticationRequired(needsUnlock)
                 }.build()
             }
-            request.intents = actions.map { it.first } + dismiss
+            val fresh = actions.map { it.first } + dismiss
+            // Posted again in another form: the actions it no longer has stop working.
+            request.intents.filter { it !in fresh }.forEach { it.cancel() }
+            request.intents = fresh
             val notice = promptNotice(request.from, request.hints, blockOnly)
             val notification = Notification.Builder(app, CHANNEL_ID)
                 .setSmallIcon(icon)

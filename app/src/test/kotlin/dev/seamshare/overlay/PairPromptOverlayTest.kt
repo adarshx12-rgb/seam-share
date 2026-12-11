@@ -9,6 +9,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
@@ -91,7 +92,8 @@ class PairPromptOverlayTest {
         timeoutMs: Long = PairPromptOverlay.TIMEOUT_MS,
         // Each read an hour later: these tests ask again at once, which the real throttle would refuse.
         throttle: PromptThrottle = PromptThrottle(object : () -> Long { var t = 0L; override fun invoke() = (t++) * 3_600_000 }),
-    ) = PairPromptOverlay(app, known, timeoutMs, Handler(Looper.getMainLooper()).asCoroutineDispatcher(), throttle)
+        sdk: Int = android.os.Build.VERSION.SDK_INT,
+    ) = PairPromptOverlay(app, known, timeoutMs, Handler(Looper.getMainLooper()).asCoroutineDispatcher(), throttle, sdk)
 
     private fun posted(): Notification? = shadowOf(notifications).allNotifications.singleOrNull()
 
@@ -237,11 +239,106 @@ class PairPromptOverlayTest {
 
     @Test
     fun aThrottledRequestShowsNothing() {
-        val throttle = PromptThrottle { 0L }.apply { ended(answered = true) } // a prompt just closed
+        val throttle = PromptThrottle { 0L }.apply { ended(answered = false) } // a prompt just went unanswered
         val pending = scope.async { prompter(Known(), throttle = throttle).ask(PeerInfo("p", "Pixel")) }
         idleUntil { pending.isCompleted }
         assertNull(pending.getCompleted())
         assertNull(posted())
+    }
+
+    // --- what the throttle is told, through ask ---
+
+    /** A clock that stands still: after an unanswered end the 20 s gap holds; after an answer it does not. */
+    private fun stillThrottle() = PromptThrottle { 0L }
+
+    @Test
+    fun aTimeoutEndsThePromptUnanswered() {
+        val throttle = stillThrottle()
+        val pending = ask(prompter(Known(), timeoutMs = 200, throttle = throttle))
+        idleUntil { pending.isCompleted && PairPromptOverlay.isIdle() }
+        assertFalse(throttle.mayStart())
+    }
+
+    @Test
+    fun aCancelledRequestEndsThePromptUnanswered() {
+        val throttle = stillThrottle()
+        val pending = ask(prompter(Known(), throttle = throttle))
+        pending.cancel()
+        idleUntil { PairPromptOverlay.isIdle() }
+        assertFalse(throttle.mayStart())
+    }
+
+    @Test
+    fun aTappedNotificationAnswerEndsThePromptAnswered() {
+        val throttle = stillThrottle()
+        val pending = ask(prompter(Known(), throttle = throttle))
+        answer(posted()!!.action("Block"))
+        idleUntil { pending.isCompleted && PairPromptOverlay.isIdle() }
+        assertTrue(throttle.mayStart())
+    }
+
+    @Test
+    fun aTappedCardAnswerEndsThePromptAnswered() {
+        unlockWithOverlays()
+        val throttle = stillThrottle()
+        val pending = askWithCard(prompter(Known(), throttle = throttle))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ANSWER_ARM_MS))
+        card()!!.button("Just this once")!!.performClick()
+        idleUntil { pending.isCompleted && PairPromptOverlay.isIdle() }
+        assertTrue(throttle.mayStart())
+    }
+
+    // --- Android 10–11: `Allow` only from an unlocked phone ---
+
+    private fun titles(n: Notification) = n.actions.map { it.title.toString() }
+
+    private fun text(n: Notification) = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+
+    @Test
+    fun onAndroid11AFullNotificationLosesItsAllowActionsWhenTheScreenGoesOff() {
+        shadowOf(app.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(false)
+        ShadowSettings.setCanDrawOverlays(false) // unlocked, but no card: the full notification
+        val pending = ask(prompter(Known(), sdk = 30))
+        val full = posted()!!
+        assertEquals(listOf("Just this once", "Always trust", "Block"), titles(full))
+        val allow = full.actions.map { it.actionIntent }
+
+        shadowOf(app.getSystemService(PowerManager::class.java)).turnScreenOn(false)
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+        shadowOf(Looper.getMainLooper()).idle()
+        val blockOnly = posted()!!
+        assertEquals(listOf("Block"), titles(blockOnly))
+        assertEquals("Unlock to answer", text(blockOnly))
+        assertTrue(shadowOf(allow[0]).isCanceled) // a tap on a stale `Allow` does nothing
+        assertTrue(shadowOf(allow[1]).isCanceled)
+        assertFalse(pending.isCompleted)
+        pending.cancel()
+    }
+
+    @Test
+    fun onAndroid11AnUnlockWithoutTheOverlayPostsTheFullNotificationAgain() {
+        ShadowSettings.setCanDrawOverlays(false) // locked (see lockThePhone): Block only
+        val pending = ask(prompter(Known(), sdk = 30))
+        assertEquals(listOf("Block"), titles(posted()!!))
+
+        shadowOf(app.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(false)
+        app.sendBroadcast(Intent(Intent.ACTION_USER_PRESENT))
+        shadowOf(Looper.getMainLooper()).idle()
+        val full = posted()!!
+        assertEquals(listOf("Just this once", "Always trust", "Block"), titles(full))
+        assertNull(text(full)) // no `Unlock to answer` on an unlocked phone
+        answer(full.action("Always trust"))
+        idleUntil { pending.isCompleted }
+        assertEquals(PairDecision.ALWAYS, pending.getCompleted())
+    }
+
+    @Test
+    fun onAndroid11AHintAndBlockOnlySayUnlockToAnswerWhenCollapsed() {
+        val pending = ask(prompter(Known(Peer("p", "Pixel", PeerStatus.TRUSTED, ByteArray(32))), sdk = 30))
+        val n = posted()!!
+        assertEquals(ALREADY_TRUSTED_LINE, n.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertTrue(text(n)!!.endsWith(UNLOCK_TO_ANSWER))
+        pending.cancel()
     }
 
     @Test
@@ -282,23 +379,32 @@ class PairPromptOverlayTest {
     @Test
     fun theCardsAnswersWakeAfter800ms() {
         unlockWithOverlays()
-        val pending = askWithCard(prompter(Known()))
-        val always = card()!!.button("Always trust")!!
-        assertFalse(always.isEnabled)
-        assertTrue(always.filterTouchesWhenObscured)
-        always.performClick() // too early: not an answer
-        Thread.sleep(50) // an answer would end the request on another thread
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ANSWER_ARM_MS - 1))
-        Thread.sleep(50)
-        shadowOf(Looper.getMainLooper()).idle()
-        assertFalse(pending.isCompleted)
-        assertTrue(card() != null)
-        assertFalse(always.isEnabled)
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1))
-        assertTrue(always.isEnabled)
-        always.performClick()
-        idleUntil { pending.isCompleted && card() == null }
-        assertEquals(PairDecision.ALWAYS, pending.getCompleted())
+        // The request runs on this test's main looper: once the card is up, everything an answer
+        // would set off happens when the looper is idled, on the looper's own clock.
+        val looper = shadowOf(Looper.getMainLooper())
+        val mainScope = CoroutineScope(SupervisorJob() + Handler(Looper.getMainLooper()).asCoroutineDispatcher())
+        try {
+            val pending = mainScope.async { prompter(Known()).ask(PeerInfo("p", "Pixel")) }
+            idleUntil { card() != null }
+            val always = card()!!.button("Always trust")!!
+            assertFalse(always.isEnabled)
+            assertTrue(always.filterTouchesWhenObscured)
+            always.performClick() // too early: not an answer
+            looper.idleFor(Duration.ofMillis(ANSWER_ARM_MS - 1))
+            looper.idle()
+            assertFalse(pending.isCompleted)
+            assertTrue(card() != null)
+            assertFalse(always.isEnabled)
+            looper.idleFor(Duration.ofMillis(1))
+            assertTrue(always.isEnabled)
+            always.performClick()
+            looper.idle()
+            assertTrue(pending.isCompleted)
+            assertEquals(PairDecision.ALWAYS, pending.getCompleted())
+            assertNull(card())
+        } finally {
+            mainScope.cancel()
+        }
     }
 
     @Test

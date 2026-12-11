@@ -111,8 +111,10 @@ class StageActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        val holding = holdSince != null
         stopPickerHold()
-        if (isFinishing) applicationContext.graph.stageShown.value = false // never leave the orb hidden
+        // Never leave the orb hidden: finishing, or destroyed while the picker held it (its timer stops here).
+        if (isFinishing || holding) leave()
     }
 
     /** The Stage is gone from the screen: the orb returns; a pairing attempt runs on but sends nothing. */
@@ -151,7 +153,9 @@ class StageActivity : ComponentActivity() {
             main.postDelayed(holdCheck, PICKER_HOLD_CHECK_MS)
         } else {
             stopPickerHold()
-            leave() // the orb returns; tapping it brings the Stage (and its picker) back
+            // The orb returns. Tapping it brings the Stage back, but not its picker: the Stage is
+            // singleTask, so the picker above it is cleared and returns cancelled.
+            leave()
         }
     }
 
