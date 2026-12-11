@@ -51,81 +51,7 @@ class StageViewModelTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
     private val bee = NearbyDevice("b", "Bee", Endpoint("10.0.0.9", 4000), visible = true)
 
-    private class FakeDeps : StageDeps {
-        val nearbyFlow = MutableStateFlow<List<NearbyDevice>>(emptyList())
-        val knownFlow = MutableStateFlow<List<Peer>>(emptyList())
-        val rows: MutableList<ShelfItem> = Collections.synchronizedList(ArrayList())
-        val sent: MutableList<ItemMeta> = Collections.synchronizedList(ArrayList())
-        val secrets: MutableList<ByteArray> = Collections.synchronizedList(ArrayList())
-        val results = ArrayDeque<() -> SendResult>()
-        var gate: CompletableDeferred<Unit>? = null
-        var pairResult: PairResult = PairResult.Refused
-
-        /** Holds [pair] until completed. */
-        var pairGate: CompletableDeferred<Unit>? = null
-        @Volatile var trustFails = false
-        val trustCalls: MutableList<String> = Collections.synchronizedList(ArrayList())
-
-        override val nearby get() = nearbyFlow
-        override fun nearbyNow() = nearbyFlow.value
-        override val known get() = knownFlow
-        override fun peer(id: String) = knownFlow.value.firstOrNull { it.id == id }
-        override fun trust(id: String, name: String, secret: ByteArray) {
-            trustCalls += id
-            if (trustFails) throw IllegalStateException("database is full")
-            knownFlow.value = knownFlow.value + Peer(id, name, PeerStatus.TRUSTED, secret)
-        }
-        override suspend fun pair(target: Endpoint): PairResult {
-            pairGate?.await()
-            return pairResult
-        }
-        override suspend fun send(target: Endpoint, secret: ByteArray, meta: ItemMeta, body: ItemBody, onProgress: (Long, Long) -> Unit): SendResult {
-            gate?.await()
-            sent += meta
-            secrets += secret
-            return synchronized(results) { results.removeFirstOrNull() }?.invoke() ?: SendResult.OK
-        }
-        override suspend fun record(item: ShelfItem) {
-            rows += item
-        }
-        override fun nowMs() = 1_234L
-
-        val shelfFlow = MutableStateFlow<List<ShelfItem>>(emptyList())
-        val deleted: MutableList<Long> = Collections.synchronizedList(ArrayList())
-        val cardsFor: MutableMap<String, () -> Card> = Collections.synchronizedMap(HashMap())
-        override val shelf get() = shelfFlow
-        override suspend fun deleteShelfRow(rowId: Long) {
-            deleted += rowId
-            shelfFlow.value = shelfFlow.value.filter { it.rowId != rowId }
-        }
-        override fun cardFromUri(uri: String): Card = cardsFor[uri]?.invoke() ?: Card.Unreadable("Couldn't read that file")
-
-        /** The test's own threads: shut down after each test, so none can outlive a failure. */
-        val threads: ExecutorService = Executors.newCachedThreadPool { r -> Thread(r, "stage-test").apply { isDaemon = true } }
-        override val io = ManualDispatcher(threads)
-        override val scope = CoroutineScope(SupervisorJob() + io)
-    }
-
-    /** Runs blocks on [pool]; while [held], queues them instead, for the test to run in the order it picks. */
-    class ManualDispatcher(private val pool: ExecutorService) : CoroutineDispatcher() {
-        private val queue = LinkedBlockingDeque<Runnable>()
-        @Volatile var held = false
-
-        override fun dispatch(context: CoroutineContext, block: Runnable) {
-            if (held) queue.addLast(block) else pool.execute(block)
-        }
-
-        /** Runs the block queued last. */
-        fun runLast() = pool.execute(queue.pollLast() ?: error("nothing queued"))
-
-        /** Stops holding and runs everything queued, oldest first. */
-        fun release() {
-            held = false
-            while (true) pool.execute(queue.pollFirst() ?: return)
-        }
-    }
-
-    private val deps = FakeDeps()
+    private val deps = FakeStageDeps()
 
     /** Lets a deliberately slow card builder finish (also when an assertion failed first). */
     private val slowGo = AtomicBoolean(false)
@@ -363,7 +289,7 @@ class StageViewModelTest {
 
     private val newcomer = NearbyDevice("n", "Newcomer", Endpoint("10.0.0.5", 4000), visible = true)
 
-    /** A Stage with a card, the branch open and an attempt with [newcomer] waiting at [FakeDeps.pairGate]. */
+    /** A Stage with a card, the branch open and an attempt with [newcomer] waiting at [FakeStageDeps.pairGate]. */
     private fun waitingForNewcomer(answer: PairResult): Pair<StageViewModel, CompletableDeferred<Unit>> {
         deps.nearbyFlow.value = listOf(newcomer)
         val vm = StageViewModel(deps)

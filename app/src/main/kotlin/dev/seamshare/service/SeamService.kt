@@ -33,6 +33,7 @@ import dev.seamshare.overlay.PairPromptOverlay
 import dev.seamshare.overlay.orbDimmed
 import dev.seamshare.stage.OutgoingCache
 import dev.seamshare.stage.StageActivity
+import dev.seamshare.tools.ToolRunner
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -203,6 +204,7 @@ class SeamService : Service() {
             }
         }
         s.launch(Dispatchers.IO) { OutgoingCache.sweep(this@SeamService) } // copies left by an earlier process
+        s.launch(Dispatchers.IO) { ToolRunner(this@SeamService).clearOld() } // tool results untouched for a day
         val orb = OrbController(this, graph.prefs, ::openStage)
         this.orb = orb
         s.launch(Dispatchers.Main) {

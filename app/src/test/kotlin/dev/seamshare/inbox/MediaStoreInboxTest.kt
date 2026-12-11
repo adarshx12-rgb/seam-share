@@ -144,6 +144,33 @@ class MediaStoreInboxTest {
     }
 
     @Test
+    fun aToolResultIsSavedThroughTheSameInsertAndNumberedLikeAReceivedFile() {
+        Robolectric.setupContentProvider(FakeMediaStore::class.java, MediaStore.AUTHORITY)
+        val first = saveToMediaStore(context.contentResolver, "a-small.jpg", "image/jpeg", byteArrayOf(1, 2, 3).inputStream())
+        val second = saveToMediaStore(context.contentResolver, "a-small.jpg", "image/jpeg", byteArrayOf(4).inputStream())
+        val names = listOf(first, second).map { uri ->
+            context.contentResolver.query(uri, null, null, null, null)!!.use { c -> c.moveToFirst(); c.getString(0) }
+        }
+        assertEquals(listOf("a-small.jpg", "a-small (1).jpg"), names)
+        // (The fake opens every file truncated, so the bytes are checked through its size column.)
+        assertEquals(3L, context.contentResolver.query(first, null, null, null, null)!!.use { c -> c.moveToFirst(); c.getLong(1) })
+    }
+
+    @Test
+    fun aSaveThatCannotReadItsSourceLeavesNothingBehind() {
+        Robolectric.setupContentProvider(FakeMediaStore::class.java, MediaStore.AUTHORITY)
+        val failing = object : java.io.InputStream() {
+            override fun read(): Int = throw java.io.IOException("gone")
+        }
+        org.junit.Assert.assertThrows(java.io.IOException::class.java) {
+            saveToMediaStore(context.contentResolver, "x.pdf", "application/pdf", failing)
+        }
+        // The pending row was deleted: the next save takes the plain name.
+        val uri = saveToMediaStore(context.contentResolver, "x.pdf", "application/pdf", byteArrayOf(1).inputStream())
+        assertEquals("x.pdf", context.contentResolver.query(uri, null, null, null, null)!!.use { c -> c.moveToFirst(); c.getString(0) })
+    }
+
+    @Test
     fun failedAddsAFailedRowAndDoesNotEmit() = runBlocking {
         val emitted = mutableListOf<ShelfItem>()
         val watcher = async(start = CoroutineStart.UNDISPATCHED) { inbox.arrivals.collect { emitted += it } }

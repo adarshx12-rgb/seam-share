@@ -122,6 +122,12 @@ fun StageScreen(
     var confirmId by rememberSaveable { mutableStateOf<String?>(null) }
     val waiting = pairing is Pairing.Waiting
     val preparing by vm.preparing.collectAsState()
+    val tools by vm.tools.collectAsState()
+    val toolProgress by vm.toolProgress.collectAsState()
+    val toolMessage by vm.toolMessage.collectAsState()
+    val toolRunning = toolProgress != null
+    var toolsOpen by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(tools) { if (tools.isEmpty()) toolsOpen = false }
 
     // A pairing outcome with no branch view to say it in: shown once, for a few seconds.
     val notice by vm.notice.collectAsState()
@@ -156,18 +162,25 @@ fun StageScreen(
         Modifier
             .fillMaxSize()
             .background(Holo.Glass) // edge to edge: under the system bars too
-            .clickable(scrimTaps, indication = null, enabled = !sending, onClick = onClose),
+            // While a tool runs a stray tap must not throw its work away (Back still does).
+            .clickable(scrimTaps, indication = null, enabled = !sending && !toolRunning, onClick = onClose),
     ) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
-            if (branchOpen) {
+            if (toolsOpen && !branchOpen) {
+                BackHandler { toolsOpen = false }
+                ToolsBranch(tools, onPick = { toolsOpen = false; vm.applyTool(it) }, onClose = { toolsOpen = false })
+            } else if (branchOpen) {
                 // While an attempt waits the branch view stays; Back then leaves the Stage.
                 BackHandler(enabled = !waiting) { vm.showBranch(false) }
                 BranchView(strangers, pairing, phase, onTapEnd = { confirmId = it.id }, onClose = { vm.showBranch(false) })
             } else {
+                val canSend = card is Card.Ready && !sending && !toolRunning
                 PortalRow(
-                    portals, failedOn, spots, canSend = card is Card.Ready && !sending,
-                    onTapPortal = { id -> if (card is Card.Ready && !sending) tapped = id }, // no card: nothing
-                    onNewDevice = { if (!sending) vm.showBranch(true) },
+                    portals, failedOn, spots, canSend = canSend,
+                    onTapPortal = { id -> if (canSend) tapped = id }, // no card: nothing
+                    onNewDevice = { if (!sending && !toolRunning) vm.showBranch(true) },
+                    newDeviceEnabled = !toolRunning,
+                    tools = { ToolsNode(enabled = tools.isNotEmpty(), progress = toolProgress) { toolsOpen = true } },
                 )
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -183,7 +196,7 @@ fun StageScreen(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         // In the branch view no portal is on screen, so nothing can be flung into one.
                         FlingCard(
-                            ready, sending, if (branchOpen) emptyList() else portals, spots,
+                            ready, sending, if (branchOpen || toolsOpen || toolRunning) emptyList() else portals, spots,
                             tapped = tapped, onTapHandled = { tapped = null }, onFling = vm::sendTo,
                         )
                         ready.note?.takeIf { !sending }?.let {
@@ -193,12 +206,21 @@ fun StageScreen(
                 }
             }
             if (!branchOpen) shownNotice?.let { Text(it, color = Holo.Cyan, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
+            if (!sending) toolMessage?.let { Text(it, color = Holo.Cyan, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
             Row(Modifier.fillMaxWidth().swallowTaps(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                TextButton(onClick = onAddFiles, enabled = !sending && !waiting) {
-                    Text("+ Files", color = if (sending || waiting) Holo.Dim else Holo.Cyan)
+                val filesOn = !sending && !waiting && !toolRunning
+                TextButton(onClick = onAddFiles, enabled = filesOn) {
+                    Text("+ Files", color = if (filesOn) Holo.Cyan else Holo.Dim)
                 }
-                TextButton(onClick = { onShowShelf(true) }, enabled = !sending) {
-                    Text("Shelf", color = if (sending) Holo.Dim else Holo.Cyan)
+                // Only for a card a tool made; once per result.
+                if ((card as? Card.Ready)?.result != null) {
+                    val saveOn = !sending && !waiting && !toolRunning && toolMessage != SAVED
+                    TextButton(onClick = vm::saveCard, enabled = saveOn) {
+                        Text("Save", color = if (saveOn) Holo.Cyan else Holo.Dim)
+                    }
+                }
+                TextButton(onClick = { onShowShelf(true) }, enabled = !sending && !toolRunning) {
+                    Text("Shelf", color = if (sending || toolRunning) Holo.Dim else Holo.Cyan)
                 }
             }
         }
@@ -211,6 +233,7 @@ fun StageScreen(
         if (shelfEvent == ShelfEvent.Resent) onShowShelf(false)
         if (shelfEvent == ShelfEvent.Resent || (shelfEvent != null && !showShelf)) vm.shelfEventHandled()
     }
+    LaunchedEffect(toolRunning, showShelf) { if (toolRunning && showShelf) onShowShelf(false) }
     if (showShelf && !sending) {
         val shelf by vm.shelf.collectAsState()
         val loaded by vm.shelfLoaded.collectAsState()
@@ -248,6 +271,8 @@ private fun PortalRow(
     canSend: Boolean,
     onTapPortal: (String) -> Unit,
     onNewDevice: () -> Unit,
+    newDeviceEnabled: Boolean,
+    tools: @Composable () -> Unit,
 ) {
     LaunchedEffect(portals) { spots.keys.retainAll(portals.map { it.device.id }.toSet()) }
     // A tap between the portals is not a scrim tap.
@@ -262,7 +287,8 @@ private fun PortalRow(
             portals.size > MAX_FIXED_PORTALS -> Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), content = items)
             else -> Row(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceEvenly, content = items)
         }
-        NewDeviceNode(lit = false, onClick = onNewDevice)
+        tools()
+        NewDeviceNode(lit = false, enabled = newDeviceEnabled, onClick = onNewDevice)
     }
 }
 
@@ -390,7 +416,10 @@ private fun CardFace(card: Card.Ready) {
         val one = card.items.singleOrNull()
         val big = one?.meta?.kind == Kind.TEXT
         Text(card.label, color = Holo.Cyan, maxLines = if (big) 8 else 2, overflow = TextOverflow.Ellipsis)
-        if (one == null || one.text == null) {
+        val result = card.result
+        if (result != null) {
+            Text(result.caption, color = Holo.Dim, textAlign = TextAlign.Center)
+        } else if (one == null || one.text == null) {
             Text(formatSize(card.items.sumOf { it.meta.size }), color = Holo.Dim)
         }
     }

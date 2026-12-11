@@ -46,6 +46,13 @@ dependencies {
     implementation(libs.androidx.sqlite.framework)
     ksp(libs.room3.compiler)
     implementation(libs.androidx.datastore.preferences)
+    // FileProvider for tool results
+    implementation(libs.androidx.core)
+    // On-phone tools: video compression and PDF merging
+    implementation(libs.media3.transformer)
+    implementation(libs.media3.effect)
+    implementation(libs.media3.common)
+    implementation(libs.pdfbox.android)
 
     testImplementation(libs.junit4)
     testImplementation(libs.androidx.test.core)

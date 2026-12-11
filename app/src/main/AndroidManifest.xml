@@ -90,6 +90,21 @@
             </intent-filter>
         </activity>
 
+        <!--
+        Tool results (cacheDir/tools/ only, see file_paths.xml) as content: URIs. Not exported, and
+        SeamShare never grants a URI permission on it: other apps cannot read it.
+        grantUriPermissions="true" only because FileProvider refuses to start without it.
+        -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="dev.seamshare.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <service
             android:name=".service.SeamService"
             android:exported="false"

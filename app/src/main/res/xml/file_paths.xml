@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The FileProvider dev.seamshare.files serves tool results only: cacheDir/tools/. -->
+<paths>
+    <cache-path name="tools" path="tools/" />
+</paths>

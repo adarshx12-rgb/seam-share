@@ -15,6 +15,8 @@ import dev.seamshare.core.ItemMeta
 import dev.seamshare.core.Kind
 import dev.seamshare.core.classifyClipboardText
 import dev.seamshare.core.sanitizeFileName
+import dev.seamshare.tools.ToolFile
+import dev.seamshare.tools.ToolOutputs
 import java.io.Closeable
 import java.io.File
 import java.io.FileInputStream
@@ -31,13 +33,23 @@ data class OutItem(val meta: ItemMeta, val body: ItemBody, val text: String?, va
 
 /**
  * What the Stage would send. [Ready.label] is shown on the card; [Ready.thumbnail] is set for a
- * single image; [Ready.note] says what was left out. [Unreadable]: nothing could be read.
+ * single image; [Ready.note] says what was left out; [Ready.result] is set only for a card a tool
+ * made (`Save` and the size caption). [Unreadable]: nothing could be read.
  */
 sealed interface Card {
     object None : Card
-    data class Ready(val items: List<OutItem>, val label: String, val thumbnail: Uri?, val note: String? = null) : Card
+    data class Ready(
+        val items: List<OutItem>,
+        val label: String,
+        val thumbnail: Uri?,
+        val note: String? = null,
+        val result: ToolResult? = null,
+    ) : Card
     data class Unreadable(val message: String) : Card
 }
+
+/** A card a tool made: [caption] is `<before> → <after>` (plus what changed, if anything). */
+data class ToolResult(val caption: String)
 
 /**
  * Builds cards from the clipboard, picked documents and share intents. Every function does I/O
@@ -449,12 +461,13 @@ internal fun copyBounded(src: InputStream, out: OutputStream, maxBytes: Long, ro
     }
 }
 
-/** Closes what [items] hold open and deletes their cache files. Safe to call more than once. */
+/** Closes what [items] hold open and deletes their cache files (tool results too). Safe to call more than once. */
 internal fun releaseItems(items: List<OutItem>) {
     for (item in items) {
         when (val open = (item.body as? ItemBody.Stream)?.open) {
             is UriSource -> open.release()
             is CachedFile -> OutgoingCache.release(open.file)
+            is ToolFile -> ToolOutputs.release(open.file)
         }
     }
 }

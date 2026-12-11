@@ -8,10 +8,14 @@ import dev.seamshare.core.ItemMeta
 import dev.seamshare.core.PairResult
 import dev.seamshare.core.Peer
 import dev.seamshare.core.SendResult
+import dev.seamshare.core.Tool
 import dev.seamshare.data.ShelfItem
+import dev.seamshare.inbox.saveToMediaStore
 import dev.seamshare.net.NearbyDevice
 import dev.seamshare.service.AppGraph
 import dev.seamshare.service.graph
+import dev.seamshare.tools.ToolRunner
+import dev.seamshare.tools.openItem
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +63,12 @@ interface StageDeps {
 
     fun nowMs(): Long
 
+    /** Runs [tool] over [items] ([dev.seamshare.tools.ToolRunner.run]): cancellable, throws on failure. */
+    suspend fun runTool(tool: Tool, items: List<OutItem>, onProgress: (Float) -> Unit): List<OutItem>
+
+    /** Saves [item] into its SeamShare folder in shared storage, as a received file is. Blocking I/O; throws on failure. */
+    fun saveToDevice(item: OutItem)
+
     /** Outlives the Stage: a send that has started finishes in it. */
     val scope: CoroutineScope
 
@@ -99,6 +109,15 @@ class GraphStageDeps(context: Context) : StageDeps {
     override fun cardFromUri(uri: String): Card = CardSource.fromUris(app, listOf(Uri.parse(uri)))
 
     override fun nowMs(): Long = graph.clock.nowMs()
+
+    private val tools by lazy { ToolRunner(app) }
+
+    override suspend fun runTool(tool: Tool, items: List<OutItem>, onProgress: (Float) -> Unit): List<OutItem> =
+        tools.run(tool, items, onProgress)
+
+    override fun saveToDevice(item: OutItem) {
+        saveToMediaStore(app.contentResolver, item.meta.name, item.meta.mime, openItem(item))
+    }
 
     override val scope: CoroutineScope get() = graph.scope
 }

@@ -12,6 +12,7 @@ import dev.seamshare.core.PairResult
 import dev.seamshare.core.Peer
 import dev.seamshare.core.PeerStatus
 import dev.seamshare.core.SendResult
+import dev.seamshare.core.Tool
 import dev.seamshare.core.sanitizeFileName
 import dev.seamshare.data.Direction
 import dev.seamshare.data.ShelfItem
@@ -102,6 +103,36 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     val pairing: StateFlow<Pairing> = _pairing.asStateFlow()
     private var pairJob: Job? = null
 
+    private val toolsCtl = ToolsController(viewModelScope, deps, { _card.value }, ::idleForTools, ::takeToolResult)
+
+    /** What the `Tools` node offers for the card ([availableTools][dev.seamshare.core.availableTools]); none unless the Stage is idle. */
+    val tools: StateFlow<List<Tool>> =
+        combine(_card, _phase, _pairing, _preparing, toolsCtl.progress) { card, phase, pairing, preparing, running ->
+            toolsFor(card, phase == SendPhase.Idle && pairing !is Pairing.Waiting && !preparing && running == null)
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** 0f..1f while a tool runs; null when idle. */
+    val toolProgress: StateFlow<Float?> get() = toolsCtl.progress
+
+    /** The last tool's or `Save`'s one-line outcome, or null. */
+    val toolMessage: StateFlow<String?> get() = toolsCtl.message
+
+    /** Runs [tool] on the card; on success the result replaces the card (see [ToolsController.apply]). */
+    fun applyTool(tool: Tool) = toolsCtl.apply(tool)
+
+    /** `Save`: only for a tool-result card, once (see [ToolsController.save]). */
+    fun saveCard() = toolsCtl.save()
+
+    private fun idleForTools(): Boolean = _phase.value == SendPhase.Idle && _pairing.value !is Pairing.Waiting && !_preparing.value
+
+    /** A tool's result becomes the card; what the old card held is released, except the items the result kept. */
+    private fun takeToolResult(result: Card.Ready) {
+        val old = _card.value as? Card.Ready
+        _card.value = result
+        val gone = old?.items.orEmpty().filter { o -> result.items.none { it === o } }
+        if (gone.isNotEmpty()) deps.scope.launch { releaseItems(gone) }
+    }
+
     private val _shelfLoaded = MutableStateFlow(false)
 
     /** False until the Shelf was first read: the sheet says `Nothing shared yet` only after that. */
@@ -170,7 +201,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
      */
     fun acceptsLaunch(): Boolean = !cardFixed()
 
-    private fun cardFixed(): Boolean = _phase.value != SendPhase.Idle || _pairing.value is Pairing.Waiting
+    private fun cardFixed(): Boolean = _phase.value != SendPhase.Idle || _pairing.value is Pairing.Waiting || toolsCtl.running
 
     private val _notice = MutableStateFlow<String?>(null)
 
@@ -204,6 +235,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     /** The Stage came back to the screen ([present]) or was left: an answer arriving meanwhile sends nothing. */
     fun setStagePresent(present: Boolean) {
         stagePresent = present
+        if (!present) toolsCtl.cancel() // a tool stops when the Stage is left; the card stays
         if (present) heldNotice?.let { _notice.value = it; heldNotice = null }
     }
 
@@ -220,7 +252,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
      * it; [onDone] gets the result on the main thread (an answer for another id counts as `Refused`).
      */
     fun shareWithNew(device: NearbyDevice, onDone: (PairResult) -> Unit = {}) {
-        if (pairJob?.isActive == true || _phase.value != SendPhase.Idle) return
+        if (pairJob?.isActive == true || _phase.value != SendPhase.Idle || toolsCtl.running) return
         val confirmed = _card.value as? Card.Ready
         _pairing.value = Pairing.Waiting(device)
         pairJob = deps.scope.launch {
@@ -296,14 +328,15 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
             }
         }
 
-    /** Replaces the card; ignored once a send has started. Releases what the old card held. */
+    /** Replaces the card; ignored once a send has started or while a tool runs. Releases what the old card held. */
     fun setCard(card: Card) {
-        if (_phase.value != SendPhase.Idle) {
+        if (_phase.value != SendPhase.Idle || toolsCtl.running) {
             release(card)
             return
         }
         (_card.value as? Card.Ready)?.takeIf { it !== card }?.let(::release)
         _card.value = card
+        toolsCtl.cardReplaced()
     }
 
     /**
@@ -355,6 +388,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
      * nothing without a card or when a send already started.
      */
     fun sendTo(deviceId: String) {
+        if (toolsCtl.running) return
         val ready = _card.value as? Card.Ready ?: return
         val device = portals.value.firstOrNull { it.device.id == deviceId }?.device
         send(ready, deviceId, device, secret = null, once = false)

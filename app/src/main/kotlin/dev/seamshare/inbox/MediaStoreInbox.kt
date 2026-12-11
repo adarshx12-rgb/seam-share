@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import java.io.FilterOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 
 /**
@@ -86,20 +87,8 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
     override fun openFile(from: PeerInfo, meta: ItemMeta): FileSink {
         val name = sanitizeFileName(meta.name)
         val mime = chooseMime(meta.mime, name)
-        val primary = folderFor(mime)
-        val uri = insertPending(primary, name, mime)
-            ?: primary.takeIf { it != Folder.DOWNLOAD }?.let { insertPending(Folder.DOWNLOAD, name, mime) }
-            ?: throw IOException("MediaStore refused the file")
-        val stream = try {
-            resolver.openOutputStream(uri, "w")
-        } catch (e: Exception) { // FileNotFoundException, SecurityException, IllegalStateException
-            null.also { Log.w(TAG, "cannot open the saved file", e) }
-        }
-        if (stream == null) {
-            deleteQuietly(uri)
-            throw IOException("cannot write the saved file")
-        }
-        return Sink(from, meta, name, mime, uri, stream)
+        val pending = createPendingMedia(resolver, name, mime)
+        return Sink(from, meta, name, mime, pending.uri, pending.out)
     }
 
     override fun failed(from: PeerInfo, meta: ItemMeta) {
@@ -149,29 +138,7 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
             resolver.query(MediaStore.setIncludePending(collection), arrayOf(MediaColumns._ID), selection, args, null)
         }
 
-    /** A new pending row in [folder], or null if MediaStore refuses it there. */
-    private fun insertPending(folder: Folder, name: String, mime: String): Uri? {
-        val values = ContentValues().apply {
-            put(MediaColumns.DISPLAY_NAME, name)
-            put(MediaColumns.MIME_TYPE, mime)
-            put(MediaColumns.RELATIVE_PATH, folder.relativePath)
-            put(MediaColumns.IS_PENDING, 1)
-        }
-        return try {
-            resolver.insert(folder.collection(), values)
-        } catch (e: Exception) { // IllegalArgumentException for a type the collection does not take
-            Log.w(TAG, "MediaStore refused a $mime file in ${folder.relativePath}", e)
-            null
-        }
-    }
-
-    private fun deleteQuietly(uri: Uri) {
-        try {
-            resolver.delete(uri, null, null)
-        } catch (e: Exception) {
-            Log.w(TAG, "cannot delete an unfinished file", e)
-        }
-    }
+    private fun deleteQuietly(uri: Uri) = deleteMediaQuietly(resolver, uri)
 
     private fun enqueue(item: ShelfItem) {
         records.trySend(Record(item, copy = false, done = null)) // an unlimited channel: never refused
@@ -232,12 +199,7 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
         override fun commit(): String {
             check(!committed && !aborted) { "sink already settled" }
             counting.close() // IOException: the server aborts
-            val published = try {
-                resolver.update(uri, ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }, null, null)
-            } catch (e: Exception) {
-                throw IOException("cannot publish the saved file", e)
-            }
-            if (published != 1) throw IOException("cannot publish the saved file")
+            publishPendingMedia(resolver, uri)
             committed = true
             val (savedName, savedSize) = savedNameAndSize(uri) ?: (name to counting.count)
             enqueue(
@@ -306,6 +268,88 @@ private class CountingOutputStream(out: OutputStream) : FilterOutputStream(out) 
         count += len
     }
 }
+
+/** A pending (not yet visible) MediaStore file at [uri], open for writing through [out]. */
+internal class PendingMedia(val uri: Uri, val out: OutputStream)
+
+/**
+ * A new pending file named [name] in the SeamShare folder for [mime] ([folderFor]), or in
+ * `Download/SeamShare` if MediaStore refuses it there, open for writing. MediaStore resolves a
+ * name already taken (`photo (1).jpg`). Throws [IOException] when it cannot be created.
+ */
+internal fun createPendingMedia(resolver: ContentResolver, name: String, mime: String): PendingMedia {
+    val primary = folderFor(mime)
+    val uri = insertPending(resolver, primary, name, mime)
+        ?: primary.takeIf { it != Folder.DOWNLOAD }?.let { insertPending(resolver, Folder.DOWNLOAD, name, mime) }
+        ?: throw IOException("MediaStore refused the file")
+    val stream = try {
+        resolver.openOutputStream(uri, "w")
+    } catch (e: Exception) { // FileNotFoundException, SecurityException, IllegalStateException
+        null.also { Log.w(MEDIA_TAG, "cannot open the saved file", e) }
+    }
+    if (stream == null) {
+        deleteMediaQuietly(resolver, uri)
+        throw IOException("cannot write the saved file")
+    }
+    return PendingMedia(uri, stream)
+}
+
+/** Makes the pending file [uri] visible; throws [IOException] if MediaStore does not. */
+internal fun publishPendingMedia(resolver: ContentResolver, uri: Uri) {
+    val published = try {
+        resolver.update(uri, ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }, null, null)
+    } catch (e: Exception) {
+        throw IOException("cannot publish the saved file", e)
+    }
+    if (published != 1) throw IOException("cannot publish the saved file")
+}
+
+/**
+ * Saves [input]'s bytes as a new file named [name] (sanitised) of type [mime] in the SeamShare
+ * folder for its type, as received files are; returns its URI. Blocking I/O. Throws
+ * [IOException] on failure, and leaves nothing behind then. [input] is closed.
+ */
+internal fun saveToMediaStore(resolver: ContentResolver, name: String, mime: String, input: InputStream): Uri {
+    val safeName = sanitizeFileName(name)
+    val pending = input.use { src ->
+        val p = createPendingMedia(resolver, safeName, chooseMime(mime, safeName))
+        try {
+            p.out.use { src.copyTo(it, 64 * 1024) }
+            publishPendingMedia(resolver, p.uri)
+        } catch (e: Exception) {
+            deleteMediaQuietly(resolver, p.uri)
+            throw e as? IOException ?: IOException("cannot save the file", e)
+        }
+        p
+    }
+    return pending.uri
+}
+
+/** A new pending row in [folder], or null if MediaStore refuses it there. */
+private fun insertPending(resolver: ContentResolver, folder: Folder, name: String, mime: String): Uri? {
+    val values = ContentValues().apply {
+        put(MediaColumns.DISPLAY_NAME, name)
+        put(MediaColumns.MIME_TYPE, mime)
+        put(MediaColumns.RELATIVE_PATH, folder.relativePath)
+        put(MediaColumns.IS_PENDING, 1)
+    }
+    return try {
+        resolver.insert(folder.collection(), values)
+    } catch (e: Exception) { // IllegalArgumentException for a type the collection does not take
+        Log.w(MEDIA_TAG, "MediaStore refused a $mime file in ${folder.relativePath}", e)
+        null
+    }
+}
+
+internal fun deleteMediaQuietly(resolver: ContentResolver, uri: Uri) {
+    try {
+        resolver.delete(uri, null, null)
+    } catch (e: Exception) {
+        Log.w(MEDIA_TAG, "cannot delete an unfinished file", e)
+    }
+}
+
+private const val MEDIA_TAG = "SeamInbox"
 
 /** A SeamShare folder in shared storage, and the MediaStore collection that holds it. */
 internal enum class Folder(val relativePath: String) {
