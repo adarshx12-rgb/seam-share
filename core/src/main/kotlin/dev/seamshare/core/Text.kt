@@ -4,6 +4,10 @@ package dev.seamshare.core
 const val MAX_TEXT_BYTES = 1_048_576
 
 private const val MAX_FILE_NAME_CHARS = 120
+
+/** Well under the 255-byte NAME_MAX of ext4/f2fs, leaving room for a collision suffix. */
+private const val MAX_FILE_NAME_BYTES = 200L
+
 private const val FALLBACK_FILE_NAME = "file"
 private val LINK = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE)
 
@@ -18,7 +22,8 @@ sealed interface ClipClass {
 
 fun classifyClipboardText(s: String?): ClipClass {
     if (s.isNullOrBlank()) return ClipClass.Empty
-    if (s.toByteArray(Charsets.UTF_8).size > MAX_TEXT_BYTES) return ClipClass.AsFile(s)
+    // UTF-8 is never shorter than the UTF-16 length, so the cheap check settles most big texts.
+    if (s.length > MAX_TEXT_BYTES || utf8Length(s) > MAX_TEXT_BYTES) return ClipClass.AsFile(s)
     val trimmed = s.trim()
     if (trimmed.none { it.isWhitespace() } && LINK.matches(trimmed)) return ClipClass.Link(trimmed)
     return ClipClass.Text(s)
@@ -27,7 +32,7 @@ fun classifyClipboardText(s: String?): ClipClass {
 /**
  * Makes a peer-supplied name safe to use as a single file name: drops any directory part,
  * replaces unsafe characters with `_` (Unicode letters and digits are kept), strips leading
- * dots and caps the length at 120 characters, keeping the extension.
+ * dots and caps the length at 120 characters and 200 UTF-8 bytes, keeping the extension.
  */
 fun sanitizeFileName(raw: String): String {
     val base = raw.substringAfterLast('/').substringAfterLast('\\')
@@ -47,16 +52,63 @@ private fun isAllowedFileNameChar(cp: Int): Boolean =
         Character.isLetterOrDigit(cp)
     }
 
+/**
+ * Caps [name] (non-empty, not starting with a dot) at [MAX_FILE_NAME_CHARS] characters and
+ * [MAX_FILE_NAME_BYTES] UTF-8 bytes. The extension is kept when at least one code point of the
+ * base name still fits beside it; otherwise the whole name is cut, so the result never starts
+ * with a dot and an over-long extension is truncated.
+ */
 private fun capLength(name: String): String {
-    if (name.length <= MAX_FILE_NAME_CHARS) return name
+    if (fits(name, MAX_FILE_NAME_CHARS, MAX_FILE_NAME_BYTES)) return name
     val dot = name.lastIndexOf('.')
-    if (dot <= 0 || name.length - dot >= MAX_FILE_NAME_CHARS) return safeTake(name, MAX_FILE_NAME_CHARS)
-    val ext = name.substring(dot)
-    return safeTake(name.substring(0, dot), MAX_FILE_NAME_CHARS - ext.length) + ext
+    if (dot > 0) {
+        val ext = name.substring(dot)
+        val base = longestPrefix(
+            name.substring(0, dot),
+            MAX_FILE_NAME_CHARS - ext.length,
+            MAX_FILE_NAME_BYTES - utf8Length(ext),
+        )
+        if (base.isNotEmpty()) return base + ext
+    }
+    return longestPrefix(name, MAX_FILE_NAME_CHARS, MAX_FILE_NAME_BYTES)
 }
 
-/** First [n] chars of [s], without splitting a surrogate pair. */
-private fun safeTake(s: String, n: Int): String {
-    val cut = if (Character.isHighSurrogate(s[n - 1])) n - 1 else n
-    return s.substring(0, cut)
+private fun fits(s: String, maxChars: Int, maxBytes: Long): Boolean =
+    s.length <= maxChars && utf8Length(s) <= maxBytes
+
+/** Longest whole-code-point prefix of [s] within both limits; never splits a surrogate pair. */
+private fun longestPrefix(s: String, maxChars: Int, maxBytes: Long): String {
+    var chars = 0
+    var bytes = 0L
+    var i = 0
+    while (i < s.length) {
+        val cp = s.codePointAt(i)
+        val nextChars = chars + Character.charCount(cp)
+        val nextBytes = bytes + utf8Length(cp)
+        if (nextChars > maxChars || nextBytes > maxBytes) break
+        chars = nextChars
+        bytes = nextBytes
+        i += Character.charCount(cp)
+    }
+    return s.substring(0, i)
+}
+
+/** UTF-8 length of [s] without encoding it. */
+private fun utf8Length(s: String): Long {
+    var bytes = 0L
+    var i = 0
+    while (i < s.length) {
+        val cp = s.codePointAt(i)
+        bytes += utf8Length(cp)
+        i += Character.charCount(cp)
+    }
+    return bytes
+}
+
+/** A lone surrogate counts as 3 bytes, the size of the U+FFFD replacement character. */
+private fun utf8Length(cp: Int): Int = when {
+    cp < 0x80 -> 1
+    cp < 0x800 -> 2
+    cp < 0x10000 -> 3
+    else -> 4
 }
