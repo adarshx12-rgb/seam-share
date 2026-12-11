@@ -26,10 +26,12 @@ import dev.seamshare.core.SeamServer
 import dev.seamshare.inbox.ArrivalNotifier
 import dev.seamshare.net.NearbyDevice
 import dev.seamshare.onboarding.MainActivity
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -54,6 +56,7 @@ class SeamService : Service() {
     private var server: SeamServer? = null
     private var serverKey: Pair<String, String>? = null
     private var serverPort = 0
+    private var boundNetwork: Network? = null
 
     /** Read by the server on its own threads. */
     @Volatile private var visibleToNew = true
@@ -88,6 +91,7 @@ class SeamService : Service() {
                 server?.stop()
                 server = null
                 serverKey = null
+                bindProcessTo(null)
             }
         }
         scope = null
@@ -111,7 +115,13 @@ class SeamService : Service() {
         }
 
     private fun startWork() {
-        val s = CoroutineScope(SupervisorJob() + serial)
+        // A failure nobody expected stops the service cleanly instead of crashing: with START_STICKY
+        // a crash would restart it straight into the same failure.
+        val failed = CoroutineExceptionHandler { _, e ->
+            Log.e(TAG, "stopping after an unexpected failure", e)
+            stopSelf()
+        }
+        val s = CoroutineScope(SupervisorJob() + serial + failed)
         scope = s
         multicastLock = getSystemService(WifiManager::class.java)
             .createMulticastLock("SeamShare").apply {
@@ -143,40 +153,62 @@ class SeamService : Service() {
     /**
      * Brings the server and discovery in line with the current Wi-Fi link, name and visibility.
      * The server is rebuilt only when the address or the name changes; discovery always restarts.
-     * Runs on [serial].
+     * A server that does not start is retried with back-off until it does or the inputs change
+     * (collectLatest cancels this then). Runs on [serial].
      */
-    private fun applyNetwork(link: WifiLink?, name: String, visible: Boolean) {
+    private suspend fun applyNetwork(link: WifiLink?, name: String, visible: Boolean) {
         visibleToNew = visible
         val discovery = graph.discovery
-        discovery.stop()
+        bindProcessTo(link?.network)
         val key = link?.let { it.ipv4 to name }
         if (key != serverKey) {
             server?.stop()
             server = null
             serverKey = null
         }
-        if (link == null) return // no Wi-Fi: nothing to serve, nobody to see
+        if (link == null) { // no Wi-Fi: nothing to serve, nobody to see
+            discovery.stop()
+            return
+        }
         val self = PeerInfo(graph.prefs.deviceId, name)
-        if (server == null) {
+        var failures = 0
+        while (server == null) {
             val s = SeamServer(self, graph.trust, graph.once, graph.limiter, AlwaysPrompter,
                 graph.inbox, { visibleToNew }, graph.clock)
-            serverPort = try {
-                s.start(link.ipv4)
+            try {
+                serverPort = s.start(link.ipv4)
+                server = s
+                serverKey = key
             } catch (e: Exception) {
-                Log.w(TAG, "server did not start", e)
-                return
+                val wait = SERVER_RETRY_MS[minOf(failures++, SERVER_RETRY_MS.lastIndex)]
+                Log.w(TAG, "server did not start; trying again in ${wait / 1000} s", e)
+                discovery.stop() // nothing to advertise meanwhile
+                delay(wait)
             }
-            server = s
-            serverKey = key
         }
-        discovery.start(self, serverPort, visible)
+        discovery.start(self, serverPort, visible, link.network)
+    }
+
+    /**
+     * Sends this process's new sockets over the Wi-Fi network (null: the default network again),
+     * so connections to other phones never go out over mobile data when the Wi-Fi has no
+     * internet. The app talks only to phones on the Wi-Fi. Runs on [serial].
+     */
+    private fun bindProcessTo(network: Network?) {
+        if (network == boundNetwork) return
+        if (!connectivity().bindProcessToNetwork(network)) Log.w(TAG, "cannot bind to the Wi-Fi network")
+        boundNetwork = network
     }
 
     /** Keeps trusted and blocked entries' names in step with what the devices now advertise. */
     private fun renameKnown(devices: List<NearbyDevice>) {
-        for (d in devices) {
-            val known = graph.trust.get(d.id) ?: continue
-            if (known.name != d.name) graph.trust.rename(d.id, d.name)
+        try {
+            for (d in devices) {
+                val known = graph.trust.get(d.id) ?: continue
+                if (known.name != d.name) graph.trust.rename(d.id, d.name)
+            }
+        } catch (e: Exception) { // the database failed: try again with the next list
+            Log.w(TAG, "cannot update known names", e)
         }
     }
 
@@ -243,6 +275,9 @@ class SeamService : Service() {
         const val CHANNEL_ID = "seamshare_running"
         private const val NOTIFICATION_ID = 1
         private const val TAG = "SeamService"
+
+        /** Waits between attempts to start the server: 2 s, 5 s, 15 s, then every 60 s. */
+        private val SERVER_RETRY_MS = longArrayOf(2_000, 5_000, 15_000, 60_000)
 
         /**
          * One thread for starting and stopping the server and discovery, shared by every service

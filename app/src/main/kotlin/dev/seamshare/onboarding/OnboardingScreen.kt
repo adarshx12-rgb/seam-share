@@ -13,14 +13,20 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -49,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import dev.seamshare.BuildConfig
@@ -118,11 +125,15 @@ fun OnboardingScreen(graph: AppGraph, refreshKey: Int) {
         if (enabled) SeamService.start(context)
     }
 
-    Scaffold { padding ->
+    val layoutDirection = LocalLayoutDirection.current
+    // System bars and cutouts; the keyboard is handled by imePadding below.
+    Scaffold(contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().consumeWindowInsets(padding).imePadding(),
+            // The insets on every side: status and navigation bars, and cutouts in landscape.
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp,
+                start = padding.calculateStartPadding(layoutDirection) + 16.dp,
+                end = padding.calculateEndPadding(layoutDirection) + 16.dp,
                 top = padding.calculateTopPadding() + 16.dp, bottom = padding.calculateBottomPadding() + 16.dp,
             ),
         ) {
@@ -282,7 +293,7 @@ private fun DeviceNameField(saved: String?, onSave: (String) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(
             value = draft ?: saved.orEmpty(),
-            onValueChange = { if (it.length <= MAX_DEVICE_NAME) draft = it },
+            onValueChange = { draft = cutToDeviceNameLength(it) }, // a long paste is cut, not refused
             label = { Text("Device name") },
             singleLine = true,
             enabled = saved != null,
@@ -333,6 +344,13 @@ private fun PeerRow(peer: Peer, action: String, onAction: () -> Unit) {
         Text(displayName(peer.name), Modifier.weight(1f))
         TextButton(onClick = onAction) { Text(action) }
     }
+}
+
+/** At most [MAX_DEVICE_NAME] chars, never splitting a surrogate pair. */
+private fun cutToDeviceNameLength(s: String): String {
+    if (s.length <= MAX_DEVICE_NAME) return s
+    val end = if (Character.isHighSurrogate(s[MAX_DEVICE_NAME - 1])) MAX_DEVICE_NAME - 1 else MAX_DEVICE_NAME
+    return s.substring(0, end)
 }
 
 private fun packageUri(context: Context): Uri = Uri.fromParts("package", context.packageName, null)

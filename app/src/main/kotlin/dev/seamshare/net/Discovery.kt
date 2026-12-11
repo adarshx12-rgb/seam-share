@@ -2,7 +2,7 @@ package dev.seamshare.net
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
+import android.net.Network
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -16,8 +16,8 @@ import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Socket
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
 /** Another SeamShare phone seen on the network. [visible] is its "Visible to new devices" switch. */
@@ -26,9 +26,9 @@ data class NearbyDevice(val id: String, val name: String, val endpoint: Endpoint
 /**
  * Advertises this phone and browses for others over mDNS (`_seamshare._tcp`, Android NSD).
  * A phone that drops off the Wi-Fi cannot say goodbye and mDNS records live for minutes, so each
- * found device is also probed (a TCP connect to its server) every [PROBE_PERIOD_MS]; after
- * [MAX_MISSES] failures in a row it is left out of [devices] until it answers again.
- * Thread-safe; NSD callbacks may arrive on any thread.
+ * found device is also probed (a TCP connect to its server over the Wi-Fi network) every
+ * [PROBE_PERIOD_MS]; after [MAX_MISSES] failures in a row it is left out of [devices] until it
+ * answers again. Thread-safe; NSD callbacks may arrive on any thread.
  */
 class Discovery(context: Context, private val selfId: String) {
     private val app = context.applicationContext
@@ -43,15 +43,32 @@ class Discovery(context: Context, private val selfId: String) {
     /** The running advertise-and-browse session, if any. Guarded by `this`. */
     private var session: Session? = null
 
+    /** Orders resolutions; kept across sessions so carried entries stay comparable. Guarded by `this`. */
+    private var seq = 0L
+
     /**
-     * Registers and browses `_seamshare._tcp` with TXT `id`, `name`, `v=1`, `vis=1|0`. Replaces a
-     * session already running, so calling it again re-advertises with the new values.
+     * One thread for NSD callbacks (on API 34+ browse and info callbacks alike, so they arrive in
+     * order) and for resolve timeouts and retries. Never shut down: NSD may still deliver to it
+     * after a session ended, and a rejecting executor would throw on NSD's thread.
+     */
+    private val nsdThread: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "SeamDiscoveryNsd").apply { isDaemon = true }
+    }
+
+    /**
+     * Registers and browses `_seamshare._tcp` on [wifi] with TXT `id`, `name`, `v=1`, `vis=1|0`.
+     * Replaces a session already running, so calling it again re-advertises with the new values.
+     * Devices already listed on the same network stay listed until the new session confirms them
+     * or the probe finds them gone, so a rename or a visibility change does not empty the list.
      */
     @Synchronized
-    fun start(self: PeerInfo, port: Int, visible: Boolean) {
-        session?.end()
-        _devices.value = emptyList()
-        session = Session(advertisement(self, port, visible)).also { it.begin() }
+    fun start(self: PeerInfo, port: Int, visible: Boolean, wifi: Network) {
+        val old = session
+        val carried = if (old != null && old.wifi == wifi) old.known() else Known(emptyMap(), emptyMap())
+        old?.end()
+        val s = Session(advertisement(self, port, visible), wifi, carried)
+        session = s
+        s.begin()
     }
 
     /** Stops advertising and browsing and empties [devices]. Does nothing when already stopped. */
@@ -72,38 +89,49 @@ class Discovery(context: Context, private val selfId: String) {
         setAttribute(TXT_VISIBLE, if (visible) "1" else "0")
     }
 
-    /** IPv4 prefixes of the Wi-Fi network, when Wi-Fi is the active network. */
-    private fun wifiPrefixes(): List<Ipv4Prefix> {
-        val net = connectivity.activeNetwork ?: return emptyList()
-        val caps = connectivity.getNetworkCapabilities(net) ?: return emptyList()
-        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return emptyList()
-        val links = connectivity.getLinkProperties(net)?.linkAddresses ?: return emptyList()
+    /** IPv4 prefixes of the Wi-Fi network [wifi]. */
+    private fun wifiPrefixes(wifi: Network): List<Ipv4Prefix> {
+        val links = connectivity.getLinkProperties(wifi)?.linkAddresses ?: return emptyList()
         return links.mapNotNull { la -> (la.address as? Inet4Address)?.let { Ipv4Prefix(it, la.prefixLength) } }
     }
 
+    /** Resolved services by instance name with their resolution's sequence number, and probe misses. */
+    private class Known(val resolved: Map<String, Pair<Long, NearbyDevice>>, val misses: Map<String, Int>)
+
     /** One registration plus one browse, with its own listeners so stale callbacks can be told apart. */
-    private inner class Session(private val advert: NsdServiceInfo) {
+    private inner class Session(private val advert: NsdServiceInfo, val wifi: Network, carried: Known) {
         private var active = true
-        private var seq = 0L
 
         /** Resolved services by service instance name, with the sequence number of their resolution. */
-        private val resolved = HashMap<String, Pair<Long, NearbyDevice>>()
-
-        /** API 34+: one info callback per service instance name. */
-        private val infoCallbacks = HashMap<String, NsdManager.ServiceInfoCallback>()
-
-        /** API 29–33: services waiting to be resolved; NSD resolves one at a time there. */
-        private val queue = ArrayDeque<NsdServiceInfo>()
-        private var resolving = false
+        private val resolved = HashMap(carried.resolved)
 
         /** Consecutive failed probes per service instance name. */
-        private val misses = HashMap<String, Int>()
+        private val misses = HashMap(carried.misses)
+
+        /**
+         * Carried over from the previous session and not yet seen by this one: removed outright,
+         * not just hidden, once the probe finds them gone.
+         */
+        private val unconfirmed = HashSet(carried.resolved.keys)
+
+        /** This phone's instance name as registered; NSD renames it on a conflict. */
+        private var ownName = advert.serviceName
+
+        /** API 34+: services the browse currently reports, and one info callback per service. */
+        private val present = HashMap<String, NsdServiceInfo>()
+        private val infoCallbacks = HashMap<String, NsdManager.ServiceInfoCallback>()
+
+        /** API 29–33: NSD resolves one service at a time there. */
+        private val resolves = ResolveQueue<NsdServiceInfo>()
+
         private val prober = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "SeamDiscoveryProbe").apply { isDaemon = true }
         }
 
         private val registration = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(info: NsdServiceInfo) {}
+            override fun onServiceRegistered(info: NsdServiceInfo) {
+                synchronized(this@Discovery) { info.serviceName?.let { ownName = it } }
+            }
             override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
                 Log.w(TAG, "register failed: $errorCode")
             }
@@ -122,54 +150,82 @@ class Discovery(context: Context, private val selfId: String) {
             override fun onServiceLost(info: NsdServiceInfo) = lost(info.serviceName)
         }
 
+        /** Called with the [Discovery] lock held. */
+        fun known() = Known(HashMap(resolved), HashMap(misses))
+
+        /** Called with the [Discovery] lock held, after this session became [session]. */
         fun begin() {
+            // SecurityException: no local network access (Android 17+). Then nothing is found.
             try {
-                nsd.registerService(advert, NsdManager.PROTOCOL_DNS_SD, registration)
-                nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, browse)
-            } catch (e: IllegalArgumentException) {
-                Log.w(TAG, "NSD refused to start", e)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    nsd.registerService(advert, NsdManager.PROTOCOL_DNS_SD, nsdThread, registration)
+                } else {
+                    nsd.registerService(advert, NsdManager.PROTOCOL_DNS_SD, registration)
+                }
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "NSD refused to advertise", e)
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, wifi, nsdThread, browse)
+                } else {
+                    nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, browse)
+                }
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "NSD refused to browse", e)
             }
             prober.scheduleWithFixedDelay(::probeAll, PROBE_PERIOD_MS, PROBE_PERIOD_MS, TimeUnit.MILLISECONDS)
+            publish()
         }
 
         /** Called with the [Discovery] lock held. */
         fun end() {
             active = false
             prober.shutdownNow()
-            misses.clear()
             quietly { nsd.unregisterService(registration) }
             quietly { nsd.stopServiceDiscovery(browse) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 infoCallbacks.values.forEach { cb -> quietly { nsd.unregisterServiceInfoCallback(cb) } }
             }
             infoCallbacks.clear()
-            queue.clear()
+            present.clear()
             resolved.clear()
+            misses.clear()
+            unconfirmed.clear()
         }
 
         private fun found(info: NsdServiceInfo) {
             synchronized(this@Discovery) {
-                if (!active) return
+                val name = info.serviceName ?: return
+                if (!active || name == ownName || name == advert.serviceName) return // never watch ourselves
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    present[name] = info
                     watch(info)
                 } else {
-                    queue.removeAll { it.serviceName == info.serviceName }
-                    queue.addLast(info)
+                    resolves.found(name, info)
                     resolveNext()
                 }
             }
         }
 
+        /** The browse lost [name]. */
         private fun lost(name: String) {
             synchronized(this@Discovery) {
                 if (!active) return
+                present.remove(name)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     infoCallbacks.remove(name)?.let { cb -> quietly { nsd.unregisterServiceInfoCallback(cb) } }
                 }
-                queue.removeAll { it.serviceName == name }
-                misses.remove(name)
-                if (resolved.remove(name) != null) publish()
+                resolves.lost(name) // a resolve already under way for it is discarded
+                forget(name)
             }
+        }
+
+        /** Called with the lock held. */
+        private fun forget(name: String) {
+            misses.remove(name)
+            unconfirmed.remove(name)
+            if (resolved.remove(name) != null) publish()
         }
 
         /** API 34+: follow the service; NSD reports every host, port or TXT change and its loss. */
@@ -182,54 +238,110 @@ class Discovery(context: Context, private val selfId: String) {
                     Log.w(TAG, "info callback failed: $errorCode")
                     synchronized(this@Discovery) { if (infoCallbacks[name] === this) infoCallbacks.remove(name) }
                 }
-                override fun onServiceUpdated(serviceInfo: NsdServiceInfo) =
-                    resolvedAs(name, serviceInfo.hostAddresses, serviceInfo)
-                override fun onServiceLost() = lost(name)
+                override fun onServiceUpdated(serviceInfo: NsdServiceInfo) {
+                    synchronized(this@Discovery) {
+                        if (infoCallbacks[name] === this) resolvedAs(name, serviceInfo.hostAddresses, serviceInfo)
+                    }
+                }
+                override fun onServiceLost() = infoLost(name, this)
                 override fun onServiceInfoCallbackUnregistered() {}
             }
             try {
-                nsd.registerServiceInfoCallback(info, app.mainExecutor, cb)
+                nsd.registerServiceInfoCallback(info, nsdThread, cb)
                 infoCallbacks[name] = cb
-            } catch (e: IllegalArgumentException) {
+            } catch (e: RuntimeException) {
                 Log.w(TAG, "info callback refused", e)
             }
         }
 
-        /** API 29–33: resolve queued services one at a time. Called with the lock held. */
-        @Suppress("DEPRECATION") // resolveService and getHost are the only way below API 34
-        private fun resolveNext() {
-            if (resolving || !active) return
-            val info = queue.removeFirstOrNull() ?: return
-            resolving = true
-            val listener = object : NsdManager.ResolveListener {
-                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                    resolvedAs(info.serviceName, listOfNotNull(serviceInfo.host), serviceInfo)
-                    synchronized(this@Discovery) { resolving = false; resolveNext() }
+        /**
+         * API 34+: [cb] lost [name]. If the browse reports the service again by now (it
+         * re-registered while the old callback was still watching), follow it with a new callback.
+         */
+        private fun infoLost(name: String, cb: NsdManager.ServiceInfoCallback) {
+            synchronized(this@Discovery) {
+                if (!active || infoCallbacks[name] !== cb) return
+                infoCallbacks.remove(name)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    quietly { nsd.unregisterServiceInfoCallback(cb) }
                 }
-
-                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                    synchronized(this@Discovery) { resolving = false; resolveNext() }
-                }
-            }
-            try {
-                nsd.resolveService(info, listener)
-            } catch (e: IllegalArgumentException) {
-                Log.w(TAG, "resolve refused", e)
-                resolving = false
+                forget(name)
+                present[name]?.let(::watch)
             }
         }
 
-        private fun resolvedAs(name: String, addresses: List<InetAddress>, info: NsdServiceInfo) {
-            synchronized(this@Discovery) {
-                if (!active) return
-                val device = nearbyDeviceOf(info.attributes, addresses, info.port, selfId, wifiPrefixes())
-                misses.remove(name)
-                if (device == null) {
-                    if (resolved.remove(name) != null) publish()
-                } else {
-                    resolved[name] = ++seq to device
-                    publish()
+        /**
+         * API 29–33: start queued resolves, one at a time. A failure frees the slot and the queue
+         * keeps draining; failed and timed-out resolves are retried as [ResolveQueue] decides.
+         * Called with the lock held.
+         */
+        @Suppress("DEPRECATION") // resolveService and getHost are the only way below API 34
+        private fun resolveNext() {
+            while (active) {
+                val attempt = resolves.next() ?: return
+                val listener = object : NsdManager.ResolveListener {
+                    override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                        synchronized(this@Discovery) {
+                            if (!active) return
+                            if (resolves.succeeded(attempt)) {
+                                resolvedAs(attempt.name, listOfNotNull(serviceInfo.host), serviceInfo)
+                            }
+                            resolveNext()
+                        }
+                    }
+
+                    override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                        synchronized(this@Discovery) {
+                            if (!active) return
+                            retryLater(resolves.failed(attempt, errorCode == NsdManager.FAILURE_ALREADY_ACTIVE))
+                            resolveNext()
+                        }
+                    }
                 }
+                try {
+                    nsd.resolveService(attempt.payload, listener)
+                    nsdThread.schedule(Runnable { timedOut(attempt) }, RESOLVE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    return
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "resolve refused", e)
+                    retryLater(resolves.failed(attempt, alreadyActive = false))
+                }
+            }
+        }
+
+        /** A resolve that never called back: free the slot and try it again later. */
+        private fun timedOut(attempt: ResolveQueue.Attempt<NsdServiceInfo>) {
+            synchronized(this@Discovery) {
+                if (!active || resolves.active !== attempt) return
+                Log.w(TAG, "resolve timed out")
+                retryLater(resolves.failed(attempt, alreadyActive = false))
+                resolveNext()
+            }
+        }
+
+        /** Called with the lock held. */
+        private fun retryLater(retry: ResolveQueue.Retry<NsdServiceInfo>?) {
+            retry ?: return
+            nsdThread.schedule(Runnable {
+                synchronized(this@Discovery) {
+                    if (!active) return@Runnable
+                    resolves.retry(retry)
+                    resolveNext()
+                }
+            }, retry.delayMs, TimeUnit.MILLISECONDS)
+        }
+
+        /** Called with the lock held. */
+        private fun resolvedAs(name: String, addresses: List<InetAddress>, info: NsdServiceInfo) {
+            if (!active) return
+            val device = nearbyDeviceOf(info.attributes, addresses, info.port, selfId, wifiPrefixes(wifi))
+            misses.remove(name)
+            unconfirmed.remove(name)
+            if (device == null) {
+                if (resolved.remove(name) != null) publish()
+            } else {
+                resolved[name] = ++seq to device
+                publish()
             }
         }
 
@@ -240,13 +352,17 @@ class Discovery(context: Context, private val selfId: String) {
                 resolved.map { (name, entry) -> Triple(name, entry.first, entry.second.endpoint) }
             }
             for ((name, seqAtStart, endpoint) in targets) {
-                val ok = answers(endpoint)
+                val ok = answers(wifi, endpoint)
                 synchronized(this@Discovery) {
                     if (active && resolved[name]?.first == seqAtStart) {
                         val before = misses[name] ?: 0
                         val after = if (ok) 0 else before + 1
-                        misses[name] = after
-                        if ((before >= MAX_MISSES) != (after >= MAX_MISSES)) publish()
+                        if (after >= MAX_MISSES && name in unconfirmed) {
+                            forget(name) // carried over and gone: nothing will report it again
+                        } else {
+                            misses[name] = after
+                            if ((before >= MAX_MISSES) != (after >= MAX_MISSES)) publish()
+                        }
                     }
                 }
             }
@@ -260,12 +376,13 @@ class Discovery(context: Context, private val selfId: String) {
     }
 
     /**
-     * True if a TCP connection to [endpoint] succeeds within [PROBE_TIMEOUT_MS]. Never throws: an
+     * True if a TCP connection to [endpoint] over [wifi] succeeds within [PROBE_TIMEOUT_MS]. The
+     * socket is bound to the Wi-Fi network, so it never goes out over mobile data. Never throws: an
      * exception escaping a scheduled task would silently end the probing.
      */
-    private fun answers(endpoint: Endpoint): Boolean =
+    private fun answers(wifi: Network, endpoint: Endpoint): Boolean =
         try {
-            Socket().use { it.connect(InetSocketAddress(endpoint.host, endpoint.port), PROBE_TIMEOUT_MS) }
+            wifi.socketFactory.createSocket().use { it.connect(InetSocketAddress(endpoint.host, endpoint.port), PROBE_TIMEOUT_MS) }
             true
         } catch (_: IOException) {
             false
@@ -276,7 +393,7 @@ class Discovery(context: Context, private val selfId: String) {
     private inline fun quietly(block: () -> Unit) {
         try {
             block()
-        } catch (_: IllegalArgumentException) {
+        } catch (_: RuntimeException) {
             // The listener was never registered (its start failed) or is already gone.
         }
     }
@@ -288,6 +405,9 @@ class Discovery(context: Context, private val selfId: String) {
         const val PROBE_PERIOD_MS = 10_000L
         const val PROBE_TIMEOUT_MS = 3_000
         const val MAX_MISSES = 2
+
+        /** A legacy resolve that has not called back by then is given up and retried. */
+        const val RESOLVE_TIMEOUT_MS = 10_000L
     }
 }
 

@@ -1,8 +1,13 @@
 package dev.seamshare.data
 
+import dev.seamshare.core.Peer
 import dev.seamshare.core.PeerStatus
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -81,8 +86,17 @@ class RoomTrustStoreTest {
     @Test
     fun observeSeesChanges() = runBlocking {
         t.trust("1", "P", s1)
-        t.block("2", "Q")
-        val peers = t.observe().first()
-        assertEquals(setOf("1" to PeerStatus.TRUSTED, "2" to PeerStatus.BLOCKED), peers.map { it.id to it.status }.toSet())
+        val seen = Channel<List<Peer>>(Channel.UNLIMITED)
+        val watcher = launch(Dispatchers.IO) { t.observe().collect { seen.send(it) } }
+        assertEquals(listOf("1" to PeerStatus.TRUSTED), withTimeout(5_000) { seen.receive() }.map { it.id to it.status })
+        // A change made after collecting started is emitted again.
+        withContext(Dispatchers.IO) { t.block("2", "Q") }
+        val next = withTimeout(5_000) {
+            var list = seen.receive()
+            while (list.size < 2) list = seen.receive()
+            list
+        }
+        assertEquals(setOf("1" to PeerStatus.TRUSTED, "2" to PeerStatus.BLOCKED), next.map { it.id to it.status }.toSet())
+        watcher.cancel()
     }
 }

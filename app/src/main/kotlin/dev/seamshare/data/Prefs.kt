@@ -2,25 +2,37 @@ package dev.seamshare.data
 
 import android.content.Context
 import android.os.Build
+import android.os.Looper
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import dev.seamshare.BuildConfig
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
+import java.io.IOException
 import java.util.UUID
 
 /** Where the orb rests: on the right or left edge, at [yFraction] (0 top, 1 bottom) of the screen height. */
 data class OrbPosition(val onRight: Boolean, val yFraction: Float)
 
-/** One DataStore per process, as DataStore requires. */
-private val Context.seamPrefs: DataStore<Preferences> by preferencesDataStore(name = "seamshare")
+/**
+ * One DataStore per process, as DataStore requires. A corrupt file is replaced with empty
+ * preferences (a new device id and default settings) rather than failing every read.
+ */
+private val Context.seamPrefs: DataStore<Preferences> by preferencesDataStore(
+    name = "seamshare",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 /** App settings, stored with DataStore. */
 class Prefs(context: Context) {
@@ -28,9 +40,10 @@ class Prefs(context: Context) {
 
     /**
      * This phone's random id, created on first read and never changed. The first read in a
-     * process does disk I/O: do it off the main thread.
+     * process does disk I/O: do it off the main thread (debug builds fail fast if it is not).
      */
     val deviceId: String by lazy {
+        check(!BuildConfig.DEBUG || !Looper.getMainLooper().isCurrentThread) { "deviceId read on the main thread" }
         runBlocking {
             store.data.first()[KEY_ID] ?: store.edit { p -> if (p[KEY_ID] == null) p[KEY_ID] = UUID.randomUUID().toString() }[KEY_ID]!!
         }
@@ -67,7 +80,12 @@ class Prefs(context: Context) {
         }
     }
 
-    private fun <T> values(read: (Preferences) -> T): Flow<T> = store.data.map(read).distinctUntilChanged()
+    /** A read error (other than corruption, handled above) shows the defaults instead of failing the flow. */
+    private fun <T> values(read: (Preferences) -> T): Flow<T> =
+        store.data
+            .catch { e -> if (e is IOException) emit(emptyPreferences()) else throw e }
+            .map(read)
+            .distinctUntilChanged()
 
     private companion object {
         val KEY_ID = stringPreferencesKey("device_id")

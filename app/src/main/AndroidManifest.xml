@@ -28,7 +28,7 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- The ongoing "SeamShare is on" notification (runtime permission on Android 13+). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Start SeamService after a reboot when SeamShare was left on. -->
+    <!-- Start SeamService after a reboot (and after an app update) when SeamShare was left on. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- The orb and overlays (later tasks); onboarding asks for it and the master switch needs it. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -36,8 +36,17 @@
          makers kill background services otherwise, and receiving needs this service alive. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!--
+    No backup and no device-to-device transfer: DataStore holds this phone's random id and the
+    database holds the pairing secrets. A restored or migrated phone would otherwise advertise the
+    old phone's id and hold its secrets. allowBackup=false stops cloud backup; the Android 12+
+    rules also stop device transfer, and the Android 10-11 rules exclude everything as well.
+    -->
     <application
         android:name=".service.SeamApp"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:label="SeamShare"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
@@ -60,6 +69,7 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
     </application>
