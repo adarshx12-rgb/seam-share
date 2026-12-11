@@ -58,6 +58,120 @@ class ToolsTest {
     }
 
     @Test
+    fun imageToolsOnlyForStillImagesAndroidHandles() {
+        for (still in listOf("image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "image/bmp")) {
+            assertTrue(Tool.COMPRESS_IMAGES in availableTools(listOf(item(still))), still)
+        }
+        for (other in listOf("image/svg+xml", "image/gif", "image/x-icon", "image/vnd.microsoft.icon", "image/x-canon-cr2")) {
+            assertEquals(listOf(Tool.ZIP), availableTools(listOf(item(other))), other)
+        }
+        assertEquals(listOf(Tool.ZIP), availableTools(listOf(item("image/png"), item("image/gif"))))
+        assertEquals(listOf(Tool.ZIP), availableTools(listOf(item(PDF), item("image/svg+xml"))))
+    }
+
+    @Test
+    fun compressVideoOnlyForContainersTransformerReads() {
+        for (v in listOf("video/mp4", "video/3gpp", "video/webm", "video/quicktime", "video/x-matroska")) {
+            assertEquals(listOf(Tool.COMPRESS_VIDEO, Tool.ZIP), availableTools(listOf(item(v, Kind.VIDEO))), v)
+        }
+        assertEquals(listOf(Tool.ZIP), availableTools(listOf(item("video/x-msvideo", Kind.VIDEO))))
+        assertEquals(listOf(Tool.ZIP), availableTools(listOf(item("video/avi", Kind.VIDEO))))
+    }
+
+    @Test
+    fun mimesAreNormalisedWithAliases() {
+        assertEquals("image/jpeg", normalizedMime(" Image/JPG ; q=1"))
+        assertEquals("image/jpeg", normalizedMime("image/pjpeg"))
+        assertEquals("application/zip", normalizedMime("application/x-zip-compressed"))
+        assertEquals("application/zip", normalizedMime("application/x-zip"))
+        // An alias of JPEG is already JPEG: no `To JPEG`.
+        assertEquals(listOf(Tool.COMPRESS_IMAGES, Tool.TO_PNG, Tool.TO_PDF, Tool.ZIP), availableTools(listOf(item("image/jpg"))))
+        assertEquals(emptyList<Tool>(), availableTools(listOf(item("application/x-zip-compressed"))))
+        assertEquals(listOf(Tool.SHRINK_PDF, Tool.ZIP), availableTools(listOf(item("application/pdf; charset=binary"))))
+    }
+
+    @Test
+    fun windowsDeviceNamesGetALeadingUnderscore() {
+        assertEquals("_CON.zip", outputName(Tool.ZIP, listOf("CON.txt")))
+        assertEquals("_nul.jpg", outputName(Tool.TO_JPEG, listOf("nul.png")))
+        assertEquals("_com1.pdf", outputName(Tool.TO_PDF, listOf("com1.jpg")))
+        assertEquals("console.zip", outputName(Tool.ZIP, listOf("console.txt")))
+        assertEquals(listOf("_LPT9", "_aux.txt", "COM10.txt"), zipNames("LPT9", "aux.txt", "COM10.txt"))
+    }
+
+    @Test
+    fun namesThatCollideOnWindowsAreNumbered() {
+        val dotted = uniqueFileNames(listOf("a.txt", "a.txt.", "a.txt "))
+        assertEquals("a.txt", dotted[0])
+        assertEquals(listOf("a.txt", "a.txt (2).", "a (2).txt "), dotted)
+        assertEquals(3, dotted.map { it.trimEnd('.', ' ').lowercase() }.toSet().size)
+        // ANGSTROM SIGN is A WITH RING ABOVE after NFC. (Combining marks are mangled by
+        // sanitizeFileName, a known, deferred issue, so they cannot show NFC here.)
+        val e1 = "\u00c5.txt"
+        val e2 = "\u212b.txt"
+        assertEquals(2, uniqueFileNames(listOf(e1, e2)).toSet().size)
+        assertTrue(uniqueFileNames(listOf(e1, e2))[1].contains("(2)"))
+        assertEquals(listOf("a.png", "A (2).PNG"), uniqueFileNames(listOf("a.png", "A.PNG")))
+        assertEquals(listOf("a.jpg", "a (2).jpg"), uniqueFileNames(listOf("a.jpg", "a.jpg")))
+    }
+
+    @Test
+    fun fitWithTailNeverExceedsTheLimits() {
+        val tooLong = "-" + "x".repeat(130)
+        val r = fitWithTail("base", tooLong)
+        assertTrue(r.length <= 120)
+        assertEquals(tooLong.take(120), r)
+        val wide = "日".repeat(80)
+        assertTrue(utf8Bytes(fitWithTail("b", wide)) <= 200)
+    }
+
+    @Test
+    fun alreadyCompressedTypesAreStored() {
+        val zeros = ByteArray(200_000)
+        fun zippedSize(name: String): Int {
+            val out = ByteArrayOutputStream()
+            zipTo(out, listOf(ZipSource(name) { ByteArrayInputStream(zeros) }))
+            return out.size()
+        }
+        assertTrue(zippedSize("photo.JPG") > 200_000)
+        assertTrue(zippedSize("notes.txt") < 10_000)
+        assertArrayEquals(zeros, readZip(ByteArrayOutputStream().also { o -> zipTo(o, listOf(ZipSource("v.mp4") { ByteArrayInputStream(zeros) })) }.toByteArray()).single().second)
+    }
+
+    @Test
+    fun cancellingFromProgressClosesTheSourceAndLeavesNoArchive() {
+        val source = TrackingStream(ByteArrayInputStream(ByteArray(300_000)))
+        val out = ByteArrayOutputStream()
+        class Cancelled : RuntimeException()
+        assertThrows(Cancelled::class.java) {
+            zipTo(out, listOf(ZipSource("a.bin") { source })) { if (it > 0) throw Cancelled() }
+        }
+        assertTrue(source.closed)
+        assertFalse(hasEndOfArchiveRecord(out.toByteArray()))
+    }
+
+    @Test
+    fun emptyEntriesAreCancellationPoints() {
+        var calls = 0
+        zipTo(ByteArrayOutputStream(), listOf(ZipSource("a") { ByteArrayInputStream(ByteArray(0)) }, ZipSource("b") { ByteArrayInputStream(ByteArray(0)) })) { calls++ }
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun nonAsciiEntryNamesRoundTrip() {
+        assertEquals(listOf("日本語 файл.txt"), zipNames("日本語 файл.txt"))
+    }
+
+    @Test
+    fun aSourceThatKeepsReadingZeroFailsInsteadOfHanging() {
+        val stuck = object : InputStream() {
+            override fun read(): Int = 0
+            override fun read(b: ByteArray, off: Int, len: Int): Int = 0
+        }
+        assertThrows(IOException::class.java) { zipTo(ByteArrayOutputStream(), listOf(ZipSource("s") { stuck })) }
+    }
+
+    @Test
     fun outputNames() {
         assertEquals("IMG 1.jpg", outputName(Tool.TO_JPEG, listOf("IMG 1.heic")))
         assertEquals("a.png", outputName(Tool.TO_PNG, listOf("a.jpg")))

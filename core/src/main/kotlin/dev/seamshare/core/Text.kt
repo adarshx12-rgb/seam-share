@@ -75,10 +75,26 @@ private fun capLength(name: String): String {
 
 /**
  * [base] cut by whole code points so that `base + tail` stays within the file-name limits; [tail]
- * (a suffix and/or extension) is always kept whole. Returns [tail] alone if it does not fit at all.
+ * (a suffix and/or extension) is kept whole when it fits. If [tail] alone is over the limits,
+ * the result is [tail]'s longest prefix within them (no part of [base]). Never over the limits.
  */
-internal fun fitWithTail(base: String, tail: String): String =
-    longestPrefix(base, MAX_FILE_NAME_CHARS - tail.length, MAX_FILE_NAME_BYTES - utf8Length(tail)) + tail
+internal fun fitWithTail(base: String, tail: String): String {
+    if (!fits(tail, MAX_FILE_NAME_CHARS, MAX_FILE_NAME_BYTES)) return longestPrefix(tail, MAX_FILE_NAME_CHARS, MAX_FILE_NAME_BYTES)
+    return longestPrefix(base, MAX_FILE_NAME_CHARS - tail.length, MAX_FILE_NAME_BYTES - utf8Length(tail)) + tail
+}
+
+/** Base names Windows reserves for devices, with or without an extension (compared without case). */
+private val WINDOWS_RESERVED: Set<String> =
+    setOf("CON", "PRN", "AUX", "NUL") + (1..9).map { "COM$it" } + (1..9).map { "LPT$it" }
+
+/**
+ * [name] (already sanitised) with a leading `_` when its base (up to the first dot, trailing
+ * spaces ignored) is a Windows device name such as `CON` or `com1.txt`; still within the limits.
+ */
+internal fun avoidReservedName(name: String): String {
+    val base = name.substringBefore('.').trimEnd(' ').uppercase(java.util.Locale.ROOT)
+    return if (base in WINDOWS_RESERVED) capLength("_$name") else name
+}
 
 private fun fits(s: String, maxChars: Int, maxBytes: Long): Boolean =
     s.length <= maxChars && utf8Length(s) <= maxBytes

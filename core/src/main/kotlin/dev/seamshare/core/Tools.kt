@@ -1,9 +1,12 @@
 package dev.seamshare.core
 
 import java.io.BufferedOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.text.Normalizer
 import java.util.Locale
+import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -12,15 +15,38 @@ enum class Tool { COMPRESS_IMAGES, TO_JPEG, TO_PNG, TO_PDF, MERGE_PDF, SHRINK_PD
 
 private const val ZIP_BUFFER_BYTES = 64 * 1024
 
+/** Still images Android decodes and re-encodes faithfully: the only ones offered image tools. */
+private val STILL_IMAGES = setOf("image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "image/bmp")
+
+/** Video containers Media3 Transformer reads: the only ones offered `Compress video`. */
+private val VIDEOS = setOf("video/mp4", "video/3gpp", "video/webm", "video/quicktime", "video/x-matroska")
+
+private const val PDF = "application/pdf"
+private const val ZIP = "application/zip"
+
+/**
+ * [mime] without parameters, trimmed and lower-cased, with common aliases folded:
+ * `image/jpg` and `image/pjpeg` are `image/jpeg`; `application/x-zip-compressed` and
+ * `application/x-zip` are `application/zip`.
+ */
+fun normalizedMime(mime: String): String =
+    when (val bare = mime.substringBefore(';').trim().lowercase(Locale.ROOT)) {
+        "image/jpg", "image/pjpeg" -> "image/jpeg"
+        "application/x-zip-compressed", "application/x-zip" -> ZIP
+        else -> bare
+    }
+
 /**
  * Tools that apply to [items], in [Tool] order. Nothing applies to an empty list or to a list
- * holding any text or link. Mime types are compared case-insensitively.
+ * holding any text or link. Mime types are compared after [normalizedMime]. Image tools are
+ * offered only for [STILL_IMAGES] (not GIF, SVG, ICO or RAW) and `Compress video` only for
+ * [VIDEOS]; anything else gets only `Zip`.
  */
 fun availableTools(items: List<ItemMeta>): List<Tool> {
     if (items.isEmpty() || items.any { it.kind == Kind.TEXT || it.kind == Kind.LINK }) return emptyList()
-    val mimes = items.map { it.mime.lowercase(Locale.ROOT) }
-    val isImage = { m: String -> m.startsWith("image/") }
-    val isPdf = { m: String -> m == "application/pdf" }
+    val mimes = items.map { normalizedMime(it.mime) }
+    val isImage = { m: String -> m in STILL_IMAGES }
+    val isPdf = { m: String -> m == PDF }
     val tools = mutableSetOf<Tool>()
     when {
         mimes.all(isImage) -> {
@@ -31,9 +57,9 @@ fun availableTools(items: List<ItemMeta>): List<Tool> {
         }
         mimes.all(isPdf) -> tools += if (mimes.size >= 2) Tool.MERGE_PDF else Tool.SHRINK_PDF
         mimes.all { isImage(it) || isPdf(it) } -> tools += Tool.MERGE_PDF
-        mimes.all { it.startsWith("video/") } -> tools += Tool.COMPRESS_VIDEO
+        mimes.all { it in VIDEOS } -> tools += Tool.COMPRESS_VIDEO
     }
-    if (!(mimes.size == 1 && mimes[0] == "application/zip")) tools += Tool.ZIP
+    if (!(mimes.size == 1 && mimes[0] == ZIP)) tools += Tool.ZIP
     return tools.sortedBy { it.ordinal }
 }
 
@@ -59,20 +85,33 @@ fun outputName(tool: Tool, inputNames: List<String>): String {
         Tool.COMPRESS_VIDEO -> fitWithTail(base, "-small.mp4")
         Tool.ZIP -> if (several) "files.zip" else fitWithTail(base, ".zip")
     }
-    return sanitizeFileName(name)
+    return avoidReservedName(sanitizeFileName(name))
 }
+
+/**
+ * [names] made safe and unique as files in one folder: each is [sanitizeFileName]d (a Windows
+ * device name such as `CON` gets a leading `_`), and a repeat becomes `a (2).txt`, `a (3).txt`, …
+ * within the same limits. Names count as repeats when they would collide on common file
+ * systems: compared after NFC, case folding and dropping trailing dots and spaces.
+ */
+fun uniqueFileNames(names: List<String>): List<String> =
+    uniqueNames(names.map { avoidReservedName(sanitizeFileName(it)) })
 
 /** One file to put in an archive. [name] is untrusted; [open] is called once, when its turn comes. */
 class ZipSource(val name: String, val open: () -> InputStream)
 
 /**
  * Writes [entries] to [out] as a zip archive, streaming with a 64 KiB buffer (constant memory).
+ * Blocks while it reads and writes: run it on an IO dispatcher.
  *
- * Entry names are [sanitizeFileName]d to a single path segment; a repeat (compared
- * case-insensitively) becomes `a (2).txt`, `a (3).txt`, … within the same limits. Sources are
+ * Entry names go through [uniqueFileNames]: one path segment each, repeats numbered `a (2).txt`.
+ * Entries whose names end in an already-compressed type (JPEG, MP4, PDF, zip, …) are stored
+ * without compression (still the DEFLATED method, at level 0), the rest deflated. Sources are
  * opened, copied and closed one at a time, in order. [onProgress] gets the running total of bytes
- * read from the sources after each chunk; throwing from it (for example on cancellation) stops the
- * copy like any other failure.
+ * read from the sources after each chunk and at least once per entry (so an empty entry is a
+ * cancellation point too); throwing from it (for example on cancellation) stops the copy like any
+ * other failure. A source whose read keeps returning 0 fails with [IOException]. A stalled `open`
+ * or `read` is not interrupted by this function: only closing the source breaks it.
  *
  * [out] is flushed but NOT closed; the caller owns it. If anything throws, the exception propagates,
  * every source opened so far is closed, later sources are never opened, and nothing more is written
@@ -83,7 +122,7 @@ class ZipSource(val name: String, val open: () -> InputStream)
  */
 fun zipTo(out: OutputStream, entries: List<ZipSource>, onProgress: (bytesRead: Long) -> Unit = {}) {
     require(entries.isNotEmpty()) { "nothing to zip" }
-    val names = uniqueNames(entries.map { sanitizeFileName(it.name) })
+    val names = uniqueFileNames(entries.map { it.name })
     val sink = GuardedOutputStream(out)
     val zip = ZipOutputStream(BufferedOutputStream(sink, ZIP_BUFFER_BYTES))
     try {
@@ -91,17 +130,24 @@ fun zipTo(out: OutputStream, entries: List<ZipSource>, onProgress: (bytesRead: L
         var total = 0L
         entries.forEachIndexed { i, source ->
             source.open().use { input ->
+                zip.setLevel(if (isCompressedAlready(names[i])) Deflater.NO_COMPRESSION else Deflater.DEFAULT_COMPRESSION)
                 zip.putNextEntry(ZipEntry(names[i]))
+                var zeros = 0
                 while (true) {
                     val n = input.read(buffer)
                     if (n < 0) break
-                    if (n == 0) continue
+                    if (n == 0) {
+                        if (++zeros > MAX_ZERO_READS) throw IOException("the source stopped giving bytes")
+                        continue
+                    }
+                    zeros = 0
                     zip.write(buffer, 0, n)
                     total += n
                     onProgress(total)
                 }
                 zip.closeEntry()
             }
+            onProgress(total)
         }
         zip.finish()
     } catch (t: Throwable) {
@@ -113,16 +159,34 @@ fun zipTo(out: OutputStream, entries: List<ZipSource>, onProgress: (bytesRead: L
     zip.close()
 }
 
-/** Keeps the first of each case-insensitive name and numbers the repeats `name (k).ext`. */
+/** Reads of 0 bytes in a row after which a source counts as stuck. */
+private const val MAX_ZERO_READS = 1_000
+
+/** Extensions of files that deflate would not make smaller: stored as they are. */
+private val COMPRESSED_EXTENSIONS = setOf(
+    "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "mp4", "m4v", "mov", "3gp", "webm", "mkv",
+    "mp3", "m4a", "aac", "ogg", "opus", "zip", "gz", "7z", "rar", "pdf", "docx", "xlsx", "pptx", "apk",
+)
+
+private fun isCompressedAlready(name: String): Boolean {
+    val dot = name.lastIndexOf('.')
+    return dot > 0 && name.substring(dot + 1).lowercase(Locale.ROOT) in COMPRESSED_EXTENSIONS
+}
+
+/** Keeps the first of each name (by [collisionKey]) and numbers the repeats `name (k).ext`. */
 private fun uniqueNames(names: List<String>): List<String> {
     val taken = HashSet<String>()
     return names.map { name ->
         var candidate = name
         var k = 2
-        while (!taken.add(candidate.lowercase(Locale.ROOT))) candidate = numbered(name, k++)
+        while (!taken.add(collisionKey(candidate))) candidate = numbered(name, k++)
         candidate
     }
 }
+
+/** What two names must differ in not to collide on case-insensitive, Windows-like file systems. */
+private fun collisionKey(name: String): String =
+    Normalizer.normalize(name, Normalizer.Form.NFC).trimEnd('.', ' ').uppercase(Locale.ROOT).lowercase(Locale.ROOT)
 
 private fun numbered(name: String, k: Int): String {
     val dot = name.lastIndexOf('.')
