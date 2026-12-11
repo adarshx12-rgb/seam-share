@@ -25,11 +25,15 @@ import dev.seamshare.service.graph
  * Never returns a result (a `PROCESS_TEXT` caller keeps its text).
  */
 class StageActivity : ComponentActivity() {
-    private val vm: StageViewModel by viewModels { viewModelFactory { initializer { StageViewModel(applicationContext.graph) } } }
+    private val vm: StageViewModel by viewModels { viewModelFactory { initializer { StageViewModel(GraphStageDeps(applicationContext.graph)) } } }
 
     private var showShelf by mutableStateOf(false)
 
+    /** The `+ Files` picker is open over the Stage: the orb stays hidden meanwhile. */
+    private var pickerOpen = false
+
     private val pick = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        pickerOpen = false
         if (uris.isNotEmpty()) {
             val app = applicationContext
             vm.load { CardSource.fromUris(app, uris) }
@@ -40,7 +44,13 @@ class StageActivity : ComponentActivity() {
         // The scrim reaches under transparent bars with light icons.
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) accept(intent) else showShelf = savedInstanceState.getBoolean(KEY_SHELF)
+        // A fresh launch, or one restored after process death (a new view model that has nothing):
+        // the launching intent supplies the card, so a restored share is not lost to the clipboard.
+        if (savedInstanceState == null || vm.isUntouched()) accept(intent)
+        savedInstanceState?.let {
+            showShelf = it.getBoolean(KEY_SHELF)
+            pickerOpen = it.getBoolean(KEY_PICKER)
+        }
         // Not a launcher activity, so Back finishes it; said here so it never just moves the task back.
         onBackPressedDispatcher.addCallback(this) { finish() }
         setContent {
@@ -48,15 +58,25 @@ class StageActivity : ComponentActivity() {
                 vm = vm,
                 showShelf = showShelf,
                 onShowShelf = { showShelf = it },
-                onAddFiles = { pick.launch(arrayOf("*/*")) },
+                onAddFiles = ::pickFiles,
                 onClose = ::finish,
             )
         }
     }
 
+    private fun pickFiles() {
+        pickerOpen = true
+        try {
+            pick.launch(arrayOf("*/*"))
+        } catch (e: RuntimeException) { // ActivityNotFoundException: no document picker
+            pickerOpen = false
+            Log.w(TAG, "cannot open the document picker: ${e.javaClass.simpleName}")
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (vm.phase.value != SendPhase.Idle) return // a send under way keeps its card
+        if (!vm.acceptsLaunch()) return // a send under way keeps its card
         setIntent(intent)
         accept(intent)
     }
@@ -64,6 +84,7 @@ class StageActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(KEY_SHELF, showShelf)
+        outState.putBoolean(KEY_PICKER, pickerOpen)
     }
 
     override fun onStart() {
@@ -73,16 +94,23 @@ class StageActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (!isChangingConfigurations) {
+        // The picker covering the Stage is still the Stage at work: the orb stays hidden, so a tap
+        // on it cannot pull the Stage over the picker.
+        if (!isChangingConfigurations && !pickerOpen) {
             applicationContext.graph.stageShown.value = false
             vm.cancelPairing() // leaving the Stage stops a pairing attempt; the other phone's prompt times out
         }
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        if (isFinishing) applicationContext.graph.stageShown.value = false // never leave the orb hidden
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         // Android 10+ lets only the focused app read the clipboard; once per launch.
-        if (hasFocus && vm.clipboardWanted && vm.phase.value == SendPhase.Idle) {
+        if (hasFocus && vm.clipboardWanted && vm.acceptsLaunch()) {
             vm.clipboardWanted = false
             val app = applicationContext
             vm.load { CardSource.fromClipboard(app) }
@@ -112,6 +140,7 @@ class StageActivity : ComponentActivity() {
         const val EXTRA_OPEN_SHELF = "open_shelf"
 
         private const val KEY_SHELF = "shelf"
+        private const val KEY_PICKER = "picker"
         private const val TAG = "SeamStage"
         private val SHARE_ACTIONS = setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE, Intent.ACTION_PROCESS_TEXT)
 

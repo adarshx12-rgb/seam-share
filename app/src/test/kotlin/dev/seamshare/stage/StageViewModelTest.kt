@@ -1,0 +1,232 @@
+package dev.seamshare.stage
+
+import android.content.Context
+import android.os.Looper
+import androidx.test.core.app.ApplicationProvider
+import dev.seamshare.core.Endpoint
+import dev.seamshare.core.ItemBody
+import dev.seamshare.core.ItemMeta
+import dev.seamshare.core.Kind
+import dev.seamshare.core.PairResult
+import dev.seamshare.core.Peer
+import dev.seamshare.core.PeerInfo
+import dev.seamshare.core.PeerStatus
+import dev.seamshare.core.SendResult
+import dev.seamshare.data.Direction
+import dev.seamshare.data.ShelfItem
+import dev.seamshare.data.ShelfState
+import dev.seamshare.net.NearbyDevice
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** The send path and card loading, with fake app parts ([StageDeps]). */
+@RunWith(RobolectricTestRunner::class)
+class StageViewModelTest {
+    private val context = ApplicationProvider.getApplicationContext<Context>()
+    private val bee = NearbyDevice("b", "Bee", Endpoint("10.0.0.9", 4000), visible = true)
+
+    private class FakeDeps : StageDeps {
+        val nearbyFlow = MutableStateFlow<List<NearbyDevice>>(emptyList())
+        val knownFlow = MutableStateFlow<List<Peer>>(emptyList())
+        val rows: MutableList<ShelfItem> = Collections.synchronizedList(ArrayList())
+        val sent: MutableList<ItemMeta> = Collections.synchronizedList(ArrayList())
+        val secrets: MutableList<ByteArray> = Collections.synchronizedList(ArrayList())
+        val results = ArrayDeque<() -> SendResult>()
+        var gate: CompletableDeferred<Unit>? = null
+        var pairResult: PairResult = PairResult.Refused
+
+        override val nearby get() = nearbyFlow
+        override fun nearbyNow() = nearbyFlow.value
+        override val known get() = knownFlow
+        override fun peer(id: String) = knownFlow.value.firstOrNull { it.id == id }
+        override fun trust(id: String, name: String, secret: ByteArray) {
+            knownFlow.value = knownFlow.value + Peer(id, name, PeerStatus.TRUSTED, secret)
+        }
+        override suspend fun pair(target: Endpoint) = pairResult
+        override suspend fun send(target: Endpoint, secret: ByteArray, meta: ItemMeta, body: ItemBody, onProgress: (Long, Long) -> Unit): SendResult {
+            gate?.await()
+            sent += meta
+            secrets += secret
+            return synchronized(results) { results.removeFirstOrNull() }?.invoke() ?: SendResult.OK
+        }
+        override suspend fun record(item: ShelfItem) {
+            rows += item
+        }
+        override fun nowMs() = 1_234L
+        override val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    }
+
+    private val deps = FakeDeps()
+
+    @After
+    fun stop() = deps.scope.cancel()
+
+    private fun idleUntil(done: () -> Boolean) {
+        val until = System.currentTimeMillis() + 5_000
+        while (!done()) {
+            check(System.currentTimeMillis() < until) { "timed out" }
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+    }
+
+    private fun text(s: String) = OutItem(ItemMeta(Kind.TEXT, "Text", s.length.toLong(), "text/plain"), ItemBody.Text(s), s, null)
+    private fun file(name: String, size: Long) = OutItem(
+        ItemMeta(Kind.FILE, name, size, "application/pdf"), ItemBody.Stream { ByteArrayInputStream(ByteArray(size.toInt())) },
+        null, "content://docs/$name",
+    )
+
+    /** A view model with [bee] trusted and nearby, its portal on the Stage, and [items] as the card. */
+    private fun ready(vararg items: OutItem): StageViewModel {
+        deps.nearbyFlow.value = listOf(bee)
+        deps.knownFlow.value = listOf(Peer("b", "Bee", PeerStatus.TRUSTED, ByteArray(32) { 7 }))
+        val vm = StageViewModel(deps)
+        vm.setCard(cardOf(items.toList()))
+        idleUntil { vm.portals.value.isNotEmpty() }
+        return vm
+    }
+
+    private fun StageViewModel.done(): SendPhase.Done {
+        idleUntil { phase.value is SendPhase.Done }
+        return phase.value as SendPhase.Done
+    }
+
+    @Test
+    fun aPeerNoLongerTrustedAtTheFlingGetsAFailedRowPerItemAndNothingSent() {
+        val vm = ready(text("one"), text("two"))
+        deps.knownFlow.value = emptyList() // untrusted on the other screen just before the fling
+        vm.sendTo("b")
+        assertTrue(vm.done().anyFailed)
+        assertEquals(listOf(ShelfState.FAILED, ShelfState.FAILED), deps.rows.map { it.state })
+        assertTrue(deps.sent.isEmpty())
+    }
+
+    @Test
+    fun aRejectedItemIsAFailedRowAndTheOthersStillGo() {
+        val vm = ready(text("one"), text("two"))
+        deps.results += { SendResult.REJECTED }
+        vm.sendTo("b")
+        assertEquals(SendPhase.Done("b", anyFailed = true), vm.done())
+        assertEquals(listOf(ShelfState.FAILED, ShelfState.OK), deps.rows.map { it.state })
+        assertEquals(2, deps.sent.size)
+    }
+
+    @Test
+    fun rowsCarryTheItemsAndThePeer() {
+        val vm = ready(text("meet at 6"), file("../report.pdf", 10))
+        vm.sendTo("b")
+        assertFalse(vm.done().anyFailed)
+        val (t, f) = deps.rows.toList()
+        assertEquals(
+            ShelfItem(
+                rowId = 0, direction = Direction.SENT, peerId = "b", peerName = "Bee", kind = Kind.TEXT, name = "Text",
+                size = 9, mime = "text/plain", text = "meet at 6", uri = null, state = ShelfState.OK, atMs = 1_234,
+            ),
+            t,
+        )
+        assertEquals(
+            ShelfItem(
+                rowId = 0, direction = Direction.SENT, peerId = "b", peerName = "Bee", kind = Kind.FILE, name = "report.pdf",
+                size = 10, mime = "application/pdf", text = null, uri = "content://docs/../report.pdf", state = ShelfState.OK, atMs = 1_234,
+            ),
+            f,
+        )
+    }
+
+    @Test
+    fun aSendThatThrowsStillWritesOneRowPerItem() {
+        val vm = ready(text("one"), text("two"), text("three"))
+        deps.results += { SendResult.OK }
+        deps.results += { throw IOException("no client") }
+        vm.sendTo("b")
+        assertTrue(vm.done().anyFailed)
+        assertEquals(listOf(ShelfState.OK, ShelfState.FAILED, ShelfState.FAILED), deps.rows.map { it.state })
+    }
+
+    @Test
+    fun aLaunchWhileSendingIsIgnoredAndItsCardReleased() {
+        val vm = ready(text("one"))
+        val gate = CompletableDeferred<Unit>().also { deps.gate = it }
+        vm.sendTo("b")
+        assertFalse(vm.acceptsLaunch())
+        val late = OutgoingCache.copyFrom(context, { ByteArrayInputStream(ByteArray(3)) })!!
+        val lateCard = cardOf(listOf(OutItem(ItemMeta(Kind.FILE, "x", 3, "application/pdf"), ItemBody.Stream(CachedFile(late)), null, "u")))
+        val before = vm.card.value
+        vm.load { lateCard }
+        idleUntil { !vm.preparing.value && !late.exists() }
+        assertSame(before, vm.card.value)
+        gate.complete(Unit)
+        vm.done()
+    }
+
+    @Test
+    fun theNewestLoadWinsAndAStaleCardIsReleased() {
+        val vm = StageViewModel(deps)
+        val slowGo = AtomicBoolean(false)
+        val stale = OutgoingCache.copyFrom(context, { ByteArrayInputStream(ByteArray(3)) })!!
+        val staleCard = cardOf(listOf(OutItem(ItemMeta(Kind.FILE, "old", 3, "application/pdf"), ItemBody.Stream(CachedFile(stale)), null, "u")))
+        vm.load {
+            while (!slowGo.get()) Thread.onSpinWait() // ignores the interrupt: finishes late anyway
+            staleCard
+        }
+        assertTrue(vm.preparing.value)
+        val fresh = cardOf(listOf(text("new")))
+        vm.load { fresh }
+        idleUntil { vm.card.value === fresh }
+        slowGo.set(true)
+        idleUntil { !stale.exists() }
+        assertSame(fresh, vm.card.value)
+        assertFalse(vm.preparing.value)
+    }
+
+    @Test
+    fun alwaysTrustStoresThePeerAndSendsWithTheNewSecret() {
+        val stranger = NearbyDevice("n", "Newcomer", Endpoint("10.0.0.5", 4000), visible = true)
+        deps.nearbyFlow.value = listOf(stranger)
+        val vm = StageViewModel(deps)
+        vm.setCard(cardOf(listOf(text("hi"))))
+        idleUntil { vm.strangers.value.isNotEmpty() }
+        vm.showBranch(true)
+        val secret = ByteArray(32) { 3 }
+        deps.pairResult = PairResult.Allowed(PeerInfo("n", "Newcomer"), secret, always = true)
+        vm.shareWithNew(stranger)
+        assertEquals(SendPhase.Done("n", anyFailed = false), vm.done())
+        assertEquals(PeerStatus.TRUSTED, deps.peer("n")?.status)
+        assertTrue(deps.secrets.single().contentEquals(secret))
+        assertFalse(vm.branchOpen.value)
+    }
+
+    @Test
+    fun anAnswerForAnotherIdIsDeclinedAndStoresNothing() {
+        val stranger = NearbyDevice("n", "Newcomer", Endpoint("10.0.0.5", 4000), visible = true)
+        deps.nearbyFlow.value = listOf(stranger)
+        val vm = StageViewModel(deps)
+        vm.setCard(cardOf(listOf(text("hi"))))
+        deps.pairResult = PairResult.Allowed(PeerInfo("someone-else", "Newcomer"), ByteArray(32), always = true)
+        vm.shareWithNew(stranger)
+        idleUntil { vm.pairing.value is Pairing.Said }
+        assertEquals(Pairing.Said("Newcomer declined"), vm.pairing.value)
+        assertNull(deps.peer("someone-else"))
+        assertNull(deps.peer("n"))
+        assertTrue(deps.sent.isEmpty())
+        assertSame(SendPhase.Idle, vm.phase.value)
+    }
+}

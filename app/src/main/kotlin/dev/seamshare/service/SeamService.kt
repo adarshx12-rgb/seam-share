@@ -116,7 +116,11 @@ class SeamService : Service() {
 
     private fun turnOff() {
         CoroutineScope(Dispatchers.IO).launch {
-            graph.prefs.setEnabled(false)
+            try {
+                graph.prefs.setEnabled(false)
+            } catch (e: Exception) { // storage failed: stop anyway, as asked; it may start again at boot
+                Log.w(TAG, "cannot save that SeamShare is off", e)
+            }
             stopSelf()
         }
     }
@@ -176,7 +180,7 @@ class SeamService : Service() {
                 .distinctUntilChanged()
                 .flowOn(Dispatchers.Default)
                 .retryWhen { e, _ -> // the orb keeps its state meanwhile, then follows again
-                    Log.w(TAG, "cannot follow nearby devices for the orb; retrying", e)
+                    Log.w(ORB_TAG, "cannot follow nearby devices for the orb; retrying", e)
                     delay(ORB_RETRY_MS)
                     true
                 }
@@ -322,6 +326,9 @@ class SeamService : Service() {
         const val CHANNEL_ID = "seamshare_running"
         private const val NOTIFICATION_ID = 1
         private const val TAG = "SeamService"
+
+        /** The orb's own tag, so `adb logcat -s SeamShare` shows why the orb looks wrong. */
+        private const val ORB_TAG = "SeamShare"
 
         /** Wait before following nearby devices for the orb again after a failure. */
         private const val ORB_RETRY_MS = 5_000L

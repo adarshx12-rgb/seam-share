@@ -252,7 +252,8 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
 
         /**
          * The name MediaStore actually stored (it may add ` (1)` or an extension) and the size it
-         * reports; the size falls back to the bytes counted. Null if the row cannot be read.
+         * reports; the size falls back to the bytes counted, also when MediaStore reports 0 for a
+         * file that is not empty (it may not have measured it yet). Null if the row cannot be read.
          */
         private fun savedNameAndSize(uri: Uri): Pair<String, Long>? =
             try {
@@ -261,7 +262,7 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
                     val stored = c.getColumnIndex(MediaColumns.DISPLAY_NAME).takeIf { it >= 0 && !c.isNull(it) }
                         ?.let(c::getString)?.takeIf { it.isNotBlank() } ?: return@use null
                     val size = c.getColumnIndex(MediaColumns.SIZE).takeIf { it >= 0 && !c.isNull(it) }
-                        ?.let(c::getLong)?.takeIf { it >= 0 } ?: counting.count
+                        ?.let(c::getLong)?.takeIf { it > 0 || (it == 0L && counting.count == 0L) } ?: counting.count
                     stored to size
                 }
             } catch (e: Exception) {

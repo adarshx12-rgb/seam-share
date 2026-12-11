@@ -22,7 +22,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 
 /**
  * The app's shared objects, created once per process. Members that read this phone's id
@@ -57,33 +60,61 @@ class AppGraph(app: Application) {
 
     init {
         scope.launch {
-            val id = prefs.deviceId // disk I/O, here on the IO dispatcher
+            val id = readDeviceId()
             prefs.deviceName.collect { name -> self.value = PeerInfo(id, name) }
         }
     }
 
-    private val clients = SharedByKey<PeerInfo, SeamClient>(create = { SeamClient(it, clock) }, close = SeamClient::close)
+    /** This phone's id, read from disk (on the IO dispatcher); retried with back-off until it can be read. */
+    private suspend fun readDeviceId(): String {
+        var wait = FIRST_RETRY_MS
+        while (true) {
+            try {
+                return prefs.deviceId
+            } catch (e: Exception) { // the lazy value is read again on the next try
+                Log.e(TAG, "cannot read this phone's id; trying again in ${wait / 1000} s", e)
+                delay(wait)
+                wait = (wait * 2).coerceAtMost(MAX_RETRY_MS)
+            }
+        }
+    }
+
+    private val clients = SharedByKey<PeerInfo, SeamClient>(
+        create = { SeamClient(it, clock) },
+        close = SeamClient::close,
+        onCloseFailure = { Log.w(TAG, "cannot close an old client", it) },
+    )
 
     /**
      * Runs [block] with a client that talks to other phones under this phone's current name. Never
-     * blocks the calling thread: it suspends only until the name has first been read. After a rename
-     * the next call gets a new client; the old one is closed when the last block using it returns.
+     * blocks the calling thread: it suspends only until the name has first been read, and throws
+     * [IOException] if that has not happened within [SELF_WAIT_MS]. After a rename the next call
+     * gets a new client; the old one is closed when the last block using it returns.
      */
     suspend fun <T> withClient(block: suspend (SeamClient) -> T): T {
-        self.filterNotNull().first()
+        withTimeoutOrNull(SELF_WAIT_MS) { self.filterNotNull().first() }
+            ?: throw IOException("this phone's id or name could not be read")
         return clients.use({ self.value!! }, block)
     }
 
     private companion object {
         const val TAG = "SeamGraph"
+        const val SELF_WAIT_MS = 10_000L
+        const val FIRST_RETRY_MS = 1_000L
+        const val MAX_RETRY_MS = 30_000L
     }
 }
 
 /**
  * One shared resource for the current key: a new key replaces it, and a replaced resource is
- * closed once no [use] holds it any more. Thread-safe.
+ * closed once no [use] holds it any more. Thread-safe. [close] runs outside the lock; if it
+ * throws, [onCloseFailure] gets the error and nothing else changes.
  */
-internal class SharedByKey<K, R>(private val create: (K) -> R, private val close: (R) -> Unit) {
+internal class SharedByKey<K, R>(
+    private val create: (K) -> R,
+    private val close: (R) -> Unit,
+    private val onCloseFailure: (Exception) -> Unit = {},
+) {
     private class Held<K, R>(val key: K, val resource: R) {
         var users = 0
         var retired = false
@@ -93,25 +124,36 @@ internal class SharedByKey<K, R>(private val create: (K) -> R, private val close
 
     /** Runs [block] with the resource for [key], which is read under the lock (so it is never stale). */
     suspend fun <T> use(key: () -> K, block: suspend (R) -> T): T {
+        var idle: R? = null // a replaced resource nobody uses: closed after the lock is let go
         val h = synchronized(this) {
             val k = key()
             val current = held?.takeIf { it.key == k } ?: Held(k, create(k)).also { fresh ->
                 held?.let { old ->
                     old.retired = true
-                    if (old.users == 0) close(old.resource)
+                    if (old.users == 0) idle = old.resource
                 }
                 held = fresh
             }
             current.users++
             current
         }
+        idle?.let(::closeQuietly)
         try {
             return block(h.resource)
         } finally {
-            synchronized(this) {
+            val last = synchronized(this) {
                 h.users--
-                if (h.retired && h.users == 0) close(h.resource)
+                h.retired && h.users == 0
             }
+            if (last) closeQuietly(h.resource)
+        }
+    }
+
+    private fun closeQuietly(resource: R) {
+        try {
+            close(resource)
+        } catch (e: Exception) {
+            onCloseFailure(e)
         }
     }
 }

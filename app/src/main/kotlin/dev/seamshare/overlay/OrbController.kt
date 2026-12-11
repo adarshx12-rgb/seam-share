@@ -477,8 +477,14 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
             refresh()
         }
 
+        /** The insets at the last re-placing; unchanged insets skip the query for the screen area. */
+        private var lastInsets: WindowInsets? = null
+
         override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
-            place() // an inset-only change re-clamps the orb without waiting for a gesture
+            if (insets != lastInsets) {
+                lastInsets = insets
+                place() // an inset-only change re-clamps the orb without waiting for a gesture
+            }
             return super.onApplyWindowInsets(insets)
         }
 

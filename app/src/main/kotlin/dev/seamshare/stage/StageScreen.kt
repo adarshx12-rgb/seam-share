@@ -11,7 +11,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -53,7 +57,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
@@ -112,6 +118,10 @@ fun StageScreen(
     val pairing by vm.pairing.collectAsState()
     var confirmId by rememberSaveable { mutableStateOf<String?>(null) }
     val waiting = pairing is Pairing.Waiting
+    val preparing by vm.preparing.collectAsState()
+
+    /** A portal tapped with a card ready: the card flies into it as if flung. */
+    var tapped by remember { mutableStateOf<String?>(null) }
 
     val view = LocalView.current
     DisposableEffect(sending) {
@@ -137,18 +147,35 @@ fun StageScreen(
                 BackHandler { vm.showBranch(false) }
                 BranchView(strangers, pairing, phase, onTapEnd = { confirmId = it.id }, onClose = { vm.showBranch(false) })
             } else {
-                PortalRow(portals, failedOn, spots, onNewDevice = { if (!sending) vm.showBranch(true) })
+                PortalRow(
+                    portals, failedOn, spots,
+                    onTapPortal = { id -> if (card is Card.Ready && !sending) tapped = id }, // no card: nothing
+                    onNewDevice = { if (!sending) vm.showBranch(true) },
+                )
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 val ready = card as? Card.Ready
                 if (ready == null) {
-                    if (!sending) Text("Copy something or add files", color = Holo.Cyan, textAlign = TextAlign.Center)
+                    val hint = when {
+                        preparing -> "Preparing…"
+                        card is Card.Unreadable -> (card as Card.Unreadable).message
+                        else -> "Copy something or add files"
+                    }
+                    if (!sending) Text(hint, color = Holo.Cyan, textAlign = TextAlign.Center, modifier = Modifier.swallowTaps())
                 } else {
-                    // In the branch view no portal is on screen, so nothing can be flung into one.
-                    FlingCard(ready, sending, if (branchOpen) emptyList() else portals, spots, onFling = vm::sendTo)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        // In the branch view no portal is on screen, so nothing can be flung into one.
+                        FlingCard(
+                            ready, sending, if (branchOpen) emptyList() else portals, spots,
+                            tapped = tapped, onTapHandled = { tapped = null }, onFling = vm::sendTo,
+                        )
+                        ready.note?.takeIf { !sending }?.let {
+                            Text(it, color = Holo.Dim, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp).swallowTaps())
+                        }
+                    }
                 }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            Row(Modifier.fillMaxWidth().swallowTaps(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 TextButton(onClick = onAddFiles, enabled = !sending && !waiting) {
                     Text("+ Files", color = if (sending || waiting) Holo.Dim else Holo.Cyan)
                 }
@@ -175,11 +202,18 @@ private fun ShareDialog(device: NearbyDevice, onShare: () -> Unit, onCancel: () 
 }
 
 @Composable
-private fun PortalRow(portals: List<Portal>, failedOn: String?, spots: MutableMap<String, Spot>, onNewDevice: () -> Unit) {
+private fun PortalRow(
+    portals: List<Portal>,
+    failedOn: String?,
+    spots: MutableMap<String, Spot>,
+    onTapPortal: (String) -> Unit,
+    onNewDevice: () -> Unit,
+) {
     LaunchedEffect(portals) { spots.keys.retainAll(portals.map { it.device.id }.toSet()) }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+    // A tap between the portals is not a scrim tap.
+    Row(Modifier.fillMaxWidth().swallowTaps(), verticalAlignment = Alignment.Top) {
         val items: @Composable RowScope.() -> Unit = {
-            portals.forEach { p -> PortalNode(p, failed = p.device.id == failedOn, spots) }
+            portals.forEach { p -> PortalNode(p, failed = p.device.id == failedOn, spots) { onTapPortal(p.device.id) } }
         }
         when {
             portals.isEmpty() -> Box(Modifier.weight(1f).heightIn(min = 64.dp), contentAlignment = Alignment.Center) {
@@ -193,8 +227,11 @@ private fun PortalRow(portals: List<Portal>, failedOn: String?, spots: MutableMa
 }
 
 @Composable
-private fun PortalNode(portal: Portal, failed: Boolean, spots: MutableMap<String, Spot>) {
-    Column(Modifier.width(84.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+private fun PortalNode(portal: Portal, failed: Boolean, spots: MutableMap<String, Spot>, onTap: () -> Unit) {
+    Column(
+        Modifier.width(84.dp).clickable(role = Role.Button, onClickLabel = "Send", onClick = onTap),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         PortalRing(
             portal.progress, failed = failed,
             modifier = Modifier.onGloballyPositioned { c ->
@@ -221,13 +258,18 @@ internal fun NewDeviceNode(lit: Boolean, onClick: () -> Unit) {
     }
 }
 
-/** The card: follows the finger; an upward fling sends it into a portal, anything else springs back. */
+/**
+ * The card: follows the finger; an upward fling sends it into a portal, anything else springs
+ * back. A portal [tapped] with the card ready sends it the same way ([onTapHandled] clears it).
+ */
 @Composable
 private fun FlingCard(
     card: Card.Ready,
     sending: Boolean,
     portals: List<Portal>,
     spots: Map<String, Spot>,
+    tapped: String?,
+    onTapHandled: () -> Unit,
     onFling: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -237,6 +279,22 @@ private fun FlingCard(
     var restCentre by remember { mutableStateOf(Offset.Zero) }
     var flying by remember(card) { mutableStateOf(false) }
     val current by rememberUpdatedState(portals) // the gesture outlives recompositions
+
+    /** Sends to [target] and flies the card into its portal; false if the portal is not on screen. */
+    fun flyInto(target: String): Boolean {
+        val into = spots[target]?.takeIf { it.visible }?.centre ?: return false
+        flying = true
+        onFling(target)
+        scope.launch { launch { shrink.animateTo(0.1f, tween(250)) }; offset.animateTo(into - restCentre, tween(250)) }
+            .invokeOnCompletion { flying = false }
+        return true
+    }
+
+    LaunchedEffect(tapped) {
+        val target = tapped ?: return@LaunchedEffect
+        onTapHandled()
+        if (!sending && current.any { it.device.id == target }) flyInto(target)
+    }
     if (sending && !flying) return // sent: the card has gone into the portal
 
     Box(
@@ -246,32 +304,30 @@ private fun FlingCard(
             .pointerInput(card, sending) {
                 if (sending) return@pointerInput
                 val tracker = VelocityTracker()
-                detectDragGestures(
-                    onDragStart = { tracker.resetTracking() },
-                    onDrag = { change, amount ->
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    tracker.resetTracking()
+                    tracker.addPosition(down.uptimeMillis, down.position)
+                    // Where the finger has put the card: a plain value, as the animated one lags behind.
+                    var dragged = offset.value
+                    fun moveBy(change: PointerInputChange, amount: Offset) {
                         change.consume()
                         tracker.addPosition(change.uptimeMillis, change.position)
-                        scope.launch { offset.snapTo(offset.value + amount) }
-                    },
-                    onDragEnd = {
-                        val v = tracker.calculateVelocity()
-                        val visible = current.mapNotNull { p ->
-                            spots[p.device.id]?.takeIf { it.visible }?.let { PortalSpot(p.device.id, it.centre.x, it.centre.y) }
-                        }
-                        val at = restCentre + offset.value
-                        val target = flingTarget(visible, at.x, at.y, v.x, v.y, density)
-                        val into = target?.let { spots[it]?.centre }
-                        if (target == null || into == null) {
-                            scope.launch { offset.animateTo(Offset.Zero, spring()) }
-                        } else {
-                            flying = true
-                            onFling(target)
-                            scope.launch { launch { shrink.animateTo(0.1f, tween(250)) }; offset.animateTo(into - restCentre, tween(250)) }
-                                .invokeOnCompletion { flying = false }
-                        }
-                    },
-                    onDragCancel = { scope.launch { offset.animateTo(Offset.Zero, spring()) } },
-                )
+                        dragged += amount
+                        val to = dragged
+                        scope.launch { offset.snapTo(to) }
+                    }
+                    val start = awaitTouchSlopOrCancellation(down.id) { change, over -> moveBy(change, over) }
+                        ?: return@awaitEachGesture // a tap, or another gesture took it
+                    val ended = drag(start.id) { change -> moveBy(change, change.positionChange()) }
+                    val v = tracker.calculateVelocity()
+                    val visible = current.mapNotNull { p ->
+                        spots[p.device.id]?.takeIf { it.visible }?.let { PortalSpot(p.device.id, it.centre.x, it.centre.y) }
+                    }
+                    val at = restCentre + dragged
+                    val target = if (ended) flingTarget(visible, at.x, at.y, v.x, v.y, density) else null
+                    if (target == null || !flyInto(target)) scope.launch { offset.animateTo(Offset.Zero, spring()) }
+                }
             }
             .offset { IntOffset(offset.value.x.roundToInt(), offset.value.y.roundToInt()) }
             .scale(shrink.value)
@@ -280,6 +336,9 @@ private fun FlingCard(
         HoloCard(Modifier.widthIn(max = 320.dp)) { CardFace(card) }
     }
 }
+
+/** Takes taps so they do not reach the scrim (which closes the Stage), without announcing a button. */
+private fun Modifier.swallowTaps(): Modifier = pointerInput(Unit) { detectTapGestures { } }
 
 @Composable
 private fun CardFace(card: Card.Ready) {

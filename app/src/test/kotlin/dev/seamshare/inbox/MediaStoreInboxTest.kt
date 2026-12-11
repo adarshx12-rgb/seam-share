@@ -130,6 +130,20 @@ class MediaStoreInboxTest {
     }
 
     @Test
+    fun aZeroSizeFromMediaStoreForAFileWithBytesUsesTheCountedSize() = runBlocking {
+        Robolectric.setupContentProvider(FakeMediaStore::class.java, MediaStore.AUTHORITY)
+        FakeMediaStore.reportZeroSize = true
+        try {
+            val sink = inbox.openFile(peer, ItemMeta(Kind.IMAGE, "photo.jpg", 3, "image/jpeg"))
+            sink.out.write(byteArrayOf(1, 2, 3))
+            sink.commit()
+            assertEquals(3L, rows(1).single().size)
+        } finally {
+            FakeMediaStore.reportZeroSize = false
+        }
+    }
+
+    @Test
     fun failedAddsAFailedRowAndDoesNotEmit() = runBlocking {
         val emitted = mutableListOf<ShelfItem>()
         val watcher = async(start = CoroutineStart.UNDISPATCHED) { inbox.arrivals.collect { emitted += it } }
@@ -196,11 +210,17 @@ class FakeMediaStore : ContentProvider() {
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, sort: String?): Cursor {
         val row = rows.getValue(ContentUris.parseId(uri))
         val cols = arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE)
-        return MatrixCursor(cols).apply { addRow(arrayOf<Any>(row.name, row.file.length())) }
+        return MatrixCursor(cols).apply { addRow(arrayOf<Any>(row.name, if (reportZeroSize) 0L else row.file.length())) }
     }
 
     override fun delete(uri: Uri, selection: String?, args: Array<out String>?) =
         if (rows.remove(ContentUris.parseId(uri)) != null) 1 else 0
 
     override fun getType(uri: Uri): String? = null
+
+    companion object {
+        /** Report SIZE 0, as MediaStore may before it has measured a new file. */
+        @Volatile
+        var reportZeroSize = false
+    }
 }

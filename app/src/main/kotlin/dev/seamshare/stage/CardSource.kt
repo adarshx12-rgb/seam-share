@@ -20,23 +20,30 @@ import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
+import java.io.OutputStream
 import java.util.Collections
 import java.util.UUID
 
 /** One item to send. [text] (texts and links) and [uri] (files) go into the Shelf row. */
 data class OutItem(val meta: ItemMeta, val body: ItemBody, val text: String?, val uri: String?)
 
-/** What the Stage would send. [label] is shown on the card; [thumbnail] is set for a single image. */
+/**
+ * What the Stage would send. [Ready.label] is shown on the card; [Ready.thumbnail] is set for a
+ * single image; [Ready.note] says what was left out. [Unreadable]: nothing could be read.
+ */
 sealed interface Card {
     object None : Card
-    data class Ready(val items: List<OutItem>, val label: String, val thumbnail: Uri?) : Card
+    data class Ready(val items: List<OutItem>, val label: String, val thumbnail: Uri?, val note: String? = null) : Card
+    data class Unreadable(val message: String) : Card
 }
 
 /**
  * Builds cards from the clipboard, picked documents and share intents. Every function does I/O
  * (binder calls, content queries, possibly a copy): call them off the main thread. Intents and
  * URIs come from other apps and are treated as untrusted: only `content:` URIs are read, one that
- * cannot be queried or opened is skipped, and never more than [MAX_SHARE_ITEMS] are taken.
+ * cannot be queried or opened is skipped (and the card says so), and never more than
+ * [MAX_SHARE_ITEMS] are taken. A copy stops when the calling thread is interrupted.
  */
 object CardSource {
     /** Call only while the Stage's window has focus (Android 10+ refuses clipboard reads otherwise). */
@@ -60,22 +67,46 @@ object CardSource {
         return fromUris(context, listOf(uri))
     }
 
-    /** Picked or shared documents; any that cannot be read are left out. */
-    fun fromUris(context: Context, uris: List<Uri>): Card {
-        val items = acceptedUris(uris).mapNotNull { readUri(context, it) }
-        return cardOf(items)
+    /** Picked or shared documents; any that cannot be read are left out, and the card says so. */
+    fun fromUris(context: Context, uris: List<Uri>): Card = cardFromUris(context, uris)
+
+    private fun cardFromUris(context: Context, uris: List<Uri?>, refused: (Uri) -> Boolean = { false }): Card {
+        val candidates = uris.filterNotNull().filter { isContentUri(it) && !refused(it) }.distinct()
+        val reads = acceptedUris(candidates).map { readUri(context, it) }
+        return cardOf(
+            reads.mapNotNull { (it as? Read.Ok)?.item },
+            failedNames = reads.mapNotNull { it as? Read.Failed }.map { it.name },
+            capped = candidates.size > MAX_SHARE_ITEMS,
+        )
     }
 
-    /** `ACTION_SEND` (text or stream), `ACTION_SEND_MULTIPLE` (streams) and `PROCESS_TEXT`; anything else is [Card.None]. */
+    /**
+     * True for a `content:` URI served by one of SeamShare's own providers: another app must not
+     * get SeamShare to read its own private data into a card (a confused deputy).
+     */
+    private fun isOwnDocument(context: Context, uri: Uri): Boolean {
+        val authority = uri.authority ?: return false
+        return try {
+            context.packageManager.resolveContentProvider(authority, 0)?.packageName == context.packageName
+        } catch (e: RuntimeException) {
+            true // cannot tell: refuse
+        }
+    }
+
+    /**
+     * `ACTION_SEND` (a `content:` stream, else the text), `ACTION_SEND_MULTIPLE` (streams) and
+     * `PROCESS_TEXT`; anything else is [Card.None]. SeamShare's own documents are refused.
+     */
     fun fromShareIntent(context: Context, intent: Intent): Card =
         try {
+            val own = { uri: Uri -> isOwnDocument(context, uri) }
             when (intent.action) {
                 Intent.ACTION_SEND -> {
-                    val stream = intent.uriExtra(Intent.EXTRA_STREAM)
-                    if (stream != null) fromUris(context, listOf(stream))
+                    val stream = intent.uriExtra(Intent.EXTRA_STREAM)?.takeIf(::isContentUri)
+                    if (stream != null) cardFromUris(context, listOf(stream), own)
                     else cardForText(intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
                 }
-                Intent.ACTION_SEND_MULTIPLE -> fromUris(context, intent.uriListExtra(Intent.EXTRA_STREAM))
+                Intent.ACTION_SEND_MULTIPLE -> cardFromUris(context, intent.uriListExtra(Intent.EXTRA_STREAM), own)
                 Intent.ACTION_PROCESS_TEXT -> cardForText(intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString())
                 else -> Card.None
             }
@@ -84,25 +115,33 @@ object CardSource {
             Card.None
         }
 
-    /** Name, size and type of [uri], or null if it cannot be queried or opened. */
-    private fun readUri(context: Context, uri: Uri): OutItem? {
+    /** One document: its item, or that it could not be read (with its display name, if known). */
+    private sealed interface Read {
+        class Ok(val item: OutItem) : Read
+        class Failed(val name: String?) : Read
+    }
+
+    /** Name, size and type of [uri]; [Read.Failed] if it cannot be queried, opened or copied. */
+    private fun readUri(context: Context, uri: Uri): Read {
         val resolver = context.contentResolver
+        var shownName: String? = null
         return try {
-            val (rawName, size) = queryNameAndSize(resolver, uri) ?: return null
-            val name = rawName?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.takeIf { it.isNotBlank() } ?: "file"
+            val (rawName, size) = queryNameAndSize(resolver, uri) ?: return Read.Failed(null)
+            shownName = rawName?.takeIf { it.isNotBlank() }
+            val name = shownName ?: uri.lastPathSegment?.takeIf { it.isNotBlank() } ?: "file"
             val mime = mimeFor(resolver.getType(uri), name)
             val kind = kindForMime(mime)
             if (size != null) {
-                resolver.openAssetFileDescriptor(uri, "r")?.close() ?: return null // can it be opened at all?
-                OutItem(ItemMeta(kind, name, size, mime), ItemBody.Stream(UriSource(resolver, uri)), null, uri.toString())
+                resolver.openAssetFileDescriptor(uri, "r")?.close() ?: return Read.Failed(shownName) // can it be opened at all?
+                Read.Ok(OutItem(ItemMeta(kind, name, size, mime), ItemBody.Stream(UriSource(resolver, uri)), null, uri.toString()))
             } else {
-                val copy = OutgoingCache.copy(context, resolver, uri) ?: return null
-                OutItem(ItemMeta(kind, name, copy.length(), mime), ItemBody.Stream(CachedFile(copy)), null, uri.toString())
+                val copy = OutgoingCache.copy(context, resolver, uri) ?: return Read.Failed(shownName)
+                Read.Ok(OutItem(ItemMeta(kind, name, copy.length(), mime), ItemBody.Stream(CachedFile(copy)), null, uri.toString()))
             }
         } catch (e: Exception) { // SecurityException, FileNotFoundException, IllegalArgumentException, …
             // Only the type: messages often name the document, which may come from the clipboard.
             Log.w(TAG, "skipping a document that cannot be read: ${e.javaClass.simpleName}")
-            null
+            Read.Failed(shownName)
         }
     }
 
@@ -130,6 +169,15 @@ object CardSource {
 
 /** Most items one card takes from a share or a pick. */
 const val MAX_SHARE_ITEMS = 100
+
+/** Largest copy of a document of unknown size. */
+const val MAX_COPY_BYTES = 4L shl 30
+
+/** A copy stops before it would leave less free space than this. */
+const val MIN_FREE_BYTES = 500L shl 20
+
+/** Free space is checked again after every this many copied bytes. */
+private const val ROOM_CHECK_BYTES = 8L shl 20
 
 /** Only `content:` URIs are read; `file:` and everything else is refused. */
 internal fun isContentUri(uri: Uri?): Boolean = uri?.scheme?.lowercase() == ContentResolver.SCHEME_CONTENT
@@ -173,9 +221,15 @@ private fun textItem(kind: Kind, name: String, text: String) =
 /** Longest text shown on a card, in chars. */
 private const val MAX_LABEL = 300
 
-/** [Card.None] for no items; otherwise the card's label and, for a single image, its thumbnail. */
-internal fun cardOf(items: List<OutItem>): Card {
-    if (items.isEmpty()) return Card.None
+/**
+ * The card for [items]: its label, a thumbnail for a single image, and a note about documents
+ * that could not be read ([failedNames], each null when its name is not known) or were left out
+ * past [MAX_SHARE_ITEMS] ([capped]). Without items: [Card.Unreadable] if something failed, else [Card.None].
+ */
+internal fun cardOf(items: List<OutItem>, failedNames: List<String?> = emptyList(), capped: Boolean = false): Card {
+    val unread = couldNotRead(failedNames)
+    if (items.isEmpty()) return unread?.let(Card::Unreadable) ?: Card.None
+    val note = listOfNotNull(unread, CAPPED_NOTE.takeIf { capped }).joinToString("\n").ifEmpty { null }
     val one = items.singleOrNull()
     val label = when {
         one == null -> "${items.size} items"
@@ -183,7 +237,16 @@ internal fun cardOf(items: List<OutItem>): Card {
         else -> sanitizeFileName(one.meta.name)
     }
     val thumbnail = one?.takeIf { it.meta.kind == Kind.IMAGE }?.uri?.let(Uri::parse)
-    return Card.Ready(items, label, thumbnail)
+    return Card.Ready(items, label, thumbnail, note)
+}
+
+internal const val CAPPED_NOTE = "Only the first $MAX_SHARE_ITEMS were added"
+
+/** `Couldn't read <name>` for one document, `Couldn't read that file` without a name, a count for more. */
+internal fun couldNotRead(names: List<String?>): String? = when (names.size) {
+    0 -> null
+    1 -> names[0]?.takeIf { it.isNotBlank() }?.let { "Couldn't read ${sanitizeFileName(it)}" } ?: "Couldn't read that file"
+    else -> "Couldn't read ${names.size} files"
 }
 
 /**
@@ -236,14 +299,28 @@ internal object OutgoingCache {
 
     private fun dir(context: Context) = File(context.cacheDir, "outgoing")
 
-    /** Copies [uri] into a new cache file; null (and nothing left behind) if it cannot be read. */
-    fun copy(context: Context, resolver: ContentResolver, uri: Uri): File? {
+    /**
+     * Copies [uri] into a new cache file; null (and nothing left behind) if it cannot be read, is
+     * bigger than [MAX_COPY_BYTES], would leave less than [MIN_FREE_BYTES] free, or the thread is
+     * interrupted (the Stage's load was cancelled).
+     */
+    fun copy(context: Context, resolver: ContentResolver, uri: Uri): File? =
+        copyFrom(context, { resolver.openInputStream(uri) })
+
+    /** [copy] from any stream, with the limits and the free-space reading as parameters (for tests). */
+    internal fun copyFrom(
+        context: Context,
+        open: () -> InputStream?,
+        maxBytes: Long = MAX_COPY_BYTES,
+        minFreeBytes: Long = MIN_FREE_BYTES,
+        usableSpace: (File) -> Long = File::getUsableSpace,
+    ): File? {
         val dir = dir(context).apply { mkdirs() }
         val file = File(dir, UUID.randomUUID().toString())
         live += file
         return try {
-            val input = resolver.openInputStream(uri) ?: throw FileNotFoundException("no stream")
-            input.use { src -> file.outputStream().use { src.copyTo(it) } }
+            val input = open() ?: throw FileNotFoundException("no stream")
+            input.use { src -> file.outputStream().use { copyBounded(src, it, maxBytes) { usableSpace(dir) - minFreeBytes } } }
             file
         } catch (e: IOException) {
             Log.w("SeamStage", "cannot copy a document: ${e.javaClass.simpleName}")
@@ -263,6 +340,33 @@ internal object OutgoingCache {
     /** Deletes cache files not in use by this process. Disk I/O: call it off the main thread. */
     fun sweep(context: Context) {
         dir(context).listFiles()?.forEach { f -> if (f !in live) f.delete() }
+    }
+}
+
+/** A copy was refused: it would be too big or fill the disk. */
+internal class CopyTooBigException : IOException("the document is too big to copy")
+
+/**
+ * Copies [src] to [out] in chunks. Throws [CopyTooBigException] before writing past [maxBytes] or
+ * past what [room] (free bytes beyond the reserve; read at the start and every few MiB) allows,
+ * and [InterruptedIOException] once the thread is interrupted. Returns the bytes copied.
+ */
+internal fun copyBounded(src: InputStream, out: OutputStream, maxBytes: Long, room: () -> Long): Long {
+    val buffer = ByteArray(64 * 1024)
+    var total = 0L
+    var allowed = minOf(maxBytes, room())
+    var nextCheck = ROOM_CHECK_BYTES
+    while (true) {
+        if (Thread.currentThread().isInterrupted) throw InterruptedIOException("cancelled")
+        val n = src.read(buffer)
+        if (n < 0) return total
+        if (total + n > allowed) throw CopyTooBigException()
+        out.write(buffer, 0, n)
+        total += n
+        if (total >= nextCheck) {
+            allowed = minOf(maxBytes, total + room())
+            nextCheck = total + ROOM_CHECK_BYTES
+        }
     }
 }
 

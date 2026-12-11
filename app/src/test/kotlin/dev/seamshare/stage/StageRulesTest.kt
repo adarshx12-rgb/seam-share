@@ -135,7 +135,7 @@ class StageRulesTest {
             Peer("z", "Blocked", PeerStatus.BLOCKED, null),
             Peer("gone", "Away", PeerStatus.TRUSTED, ByteArray(32)),
         )
-        val portals = portalsOf(nearby, known, SendPhase.Idle)
+        val portals = portalsOf(nearby, known, SendPhase.Idle, null)
         assertEquals(listOf("b", "a", "c"), portals.map { it.device.id })
         assertTrue(portals.all { it.progress == null })
     }
@@ -144,8 +144,30 @@ class StageRulesTest {
     fun onlyTheTargetPortalShowsProgress() {
         val nearby = listOf(device("a", "A"), device("b", "B"))
         val known = nearby.map { Peer(it.id, it.name, PeerStatus.TRUSTED, ByteArray(32)) }
-        assertEquals(listOf(null, 0.25f), portalsOf(nearby, known, SendPhase.Sending("b", 0.25f)).map { it.progress })
-        assertEquals(listOf(1f, null), portalsOf(nearby, known, SendPhase.Done("a", anyFailed = true)).map { it.progress })
+        assertEquals(listOf(null, 0.25f), portalsOf(nearby, known, SendPhase.Sending("b", 0.25f), null).map { it.progress })
+        assertEquals(listOf(1f, null), portalsOf(nearby, known, SendPhase.Done("a", anyFailed = true), null).map { it.progress })
+    }
+
+    @Test
+    fun theTargetPortalStaysWhileItsSendRunsEvenIfDiscoveryDropsIt() {
+        val a = device("a", "A")
+        val b = device("b", "B")
+        val known = listOf(a, b).map { Peer(it.id, it.name, PeerStatus.TRUSTED, ByteArray(32)) }
+        // b dropped out of discovery mid-send: its ring stays; a, not the target, goes as before.
+        assertEquals(listOf("b" to 0.5f), portalsOf(emptyList(), known, SendPhase.Sending("b", 0.5f), b).map { it.device.id to it.progress })
+        assertEquals(listOf("b" to 1f), portalsOf(emptyList(), known, SendPhase.Done("b", anyFailed = true), b).map { it.device.id to it.progress })
+        // Once idle again it is gone, and a target is never shown twice.
+        assertEquals(emptyList<String>(), portalsOf(emptyList(), known, SendPhase.Idle, b).map { it.device.id })
+        assertEquals(listOf("a", "b"), portalsOf(listOf(b, a), known, SendPhase.Sending("b", 0.5f), b).map { it.device.id })
+        // A target that is not the phase's device is not pinned.
+        assertEquals(emptyList<String>(), portalsOf(emptyList(), known, SendPhase.Sending("a", 0.5f), b).map { it.device.id })
+    }
+
+    @Test
+    fun portalsSortIgnoringCase() {
+        val nearby = listOf(device("w", "Beta"), device("x", "alpha"), device("v", "ALPHA"))
+        val known = nearby.map { Peer(it.id, it.name, PeerStatus.TRUSTED, ByteArray(32)) }
+        assertEquals(listOf("v", "x", "w"), portalsOf(nearby, known, SendPhase.Idle, null).map { it.device.id })
     }
 
     @Test

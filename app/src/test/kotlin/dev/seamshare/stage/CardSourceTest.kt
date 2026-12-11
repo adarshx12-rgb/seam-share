@@ -4,6 +4,7 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
@@ -14,6 +15,7 @@ import dev.seamshare.core.ItemBody
 import dev.seamshare.core.Kind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -21,6 +23,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.io.File
 import java.io.FileNotFoundException
 
@@ -119,6 +124,7 @@ class CardSourceTest {
         val card = CardSource.fromShareIntent(context, sendMultiple((0 until 150).map { doc("photo?n=$it") })) as Card.Ready
         assertEquals(100, card.items.size)
         assertEquals("100 items", card.label)
+        assertEquals("Only the first 100 were added", card.note)
         assertEquals(null, card.thumbnail)
     }
 
@@ -139,6 +145,91 @@ class CardSourceTest {
         assertSame(Card.None, CardSource.fromShareIntent(context, Intent(Intent.ACTION_VIEW, doc("photo"))))
         assertSame(Card.None, CardSource.fromShareIntent(context, Intent(Intent.ACTION_SEND)))
         assertSame(Card.None, CardSource.fromShareIntent(context, Intent(Intent.ACTION_PROCESS_TEXT)))
+    }
+
+    @Test
+    fun aCardSaysWhichDocumentsCouldNotBeRead() {
+        val one = CardSource.fromUris(context, listOf(doc("unopenable"), doc("photo"))) as Card.Ready
+        assertEquals("Couldn't read locked.bin", one.note)
+        val two = CardSource.fromUris(context, listOf(doc("unopenable"), doc("broken"), doc("photo"))) as Card.Ready
+        assertEquals("Couldn't read 2 files", two.note)
+        assertEquals(null, (CardSource.fromUris(context, listOf(doc("photo"))) as Card.Ready).note)
+    }
+
+    @Test
+    fun nothingReadableIsSaidInsteadOfTheEmptyHint() {
+        assertEquals(Card.Unreadable("Couldn't read locked.bin"), CardSource.fromUris(context, listOf(doc("unopenable"))))
+        assertEquals(Card.Unreadable("Couldn't read that file"), CardSource.fromUris(context, listOf(doc("broken"))))
+    }
+
+    @Test
+    fun aSendWithANonContentStreamFallsBackToItsText() {
+        val share = Intent(Intent.ACTION_SEND)
+            .putExtra(Intent.EXTRA_STREAM, Uri.parse("file:///sdcard/a.txt"))
+            .putExtra(Intent.EXTRA_TEXT, "meet at 6")
+        val card = CardSource.fromShareIntent(context, share) as Card.Ready
+        assertEquals("meet at 6", card.items.single().text)
+    }
+
+    @Test
+    fun aShareOfSeamSharesOwnDocumentsIsRefusedButAPickIsNot() {
+        val own = "dev.seamshare.test.own"
+        Robolectric.setupContentProvider(FakeDocs::class.java, own)
+        shadowOf(context.packageManager).addOrUpdateProvider(
+            ProviderInfo().apply {
+                authority = own
+                packageName = context.packageName
+                name = FakeDocs::class.java.name
+            },
+        )
+        val mine = Uri.parse("content://$own/photo")
+        assertSame(Card.None, CardSource.fromShareIntent(context, send(mine)))
+        assertSame(Card.None, CardSource.fromShareIntent(context, sendMultiple(listOf(mine))))
+        assertEquals(1, (CardSource.fromShareIntent(context, sendMultiple(listOf(mine, doc("photo")))) as Card.Ready).items.size)
+        assertEquals("photo.jpg", (CardSource.fromUris(context, listOf(mine)) as Card.Ready).items.single().meta.name)
+    }
+
+    private fun outgoing(): Set<String> = File(context.cacheDir, "outgoing").list().orEmpty().toSet()
+
+    @Test
+    fun aCopyStopsAtItsSizeCapAndLeavesNothing() {
+        val before = outgoing()
+        assertNull(OutgoingCache.copyFrom(context, { ByteArrayInputStream(ByteArray(1000)) }, maxBytes = 999))
+        assertEquals(before, outgoing())
+        val ok = OutgoingCache.copyFrom(context, { ByteArrayInputStream(ByteArray(1000)) }, maxBytes = 1000)!!
+        assertEquals(1000L, ok.length())
+        OutgoingCache.release(ok)
+    }
+
+    @Test
+    fun aCopyStopsBeforeItWouldLeaveTooLittleFreeSpace() {
+        val before = outgoing()
+        val room = { _: File -> 1_500L } // 500 bytes above a 1000-byte reserve
+        assertNull(OutgoingCache.copyFrom(context, { ByteArrayInputStream(ByteArray(600)) }, minFreeBytes = 1_000, usableSpace = room))
+        assertEquals(before, outgoing())
+        val ok = OutgoingCache.copyFrom(context, { ByteArrayInputStream(ByteArray(400)) }, minFreeBytes = 1_000, usableSpace = room)!!
+        OutgoingCache.release(ok)
+    }
+
+    @Test
+    fun anEndlessCopyStopsWhenCancelledAndDeletesItsPartialFile() {
+        val before = outgoing()
+        var result: File? = File("not run")
+        var reads = 0
+        val endless = object : InputStream() {
+            override fun read() = 0
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (++reads == 50) Thread.currentThread().interrupt() // the load was cancelled
+                return len
+            }
+        }
+        val worker = Thread { result = OutgoingCache.copyFrom(context, { endless }) }
+        worker.start()
+        worker.join(10_000)
+        assertFalse(worker.isAlive)
+        assertNull(result)
+        assertTrue(reads in 50..51)
+        assertEquals(before, outgoing())
     }
 
     @Test
