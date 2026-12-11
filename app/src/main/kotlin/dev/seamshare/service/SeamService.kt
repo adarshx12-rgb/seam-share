@@ -26,6 +26,8 @@ import dev.seamshare.core.SeamServer
 import dev.seamshare.inbox.ArrivalNotifier
 import dev.seamshare.net.NearbyDevice
 import dev.seamshare.onboarding.MainActivity
+import dev.seamshare.overlay.OrbController
+import dev.seamshare.overlay.orbDimmed
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,10 +35,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 
 /**
@@ -51,6 +56,9 @@ class SeamService : Service() {
     private var scope: CoroutineScope? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+
+    /** The floating orb; touched only on the main thread. */
+    private var orb: OrbController? = null
 
     // Touched only on [serial].
     private var server: SeamServer? = null
@@ -74,10 +82,13 @@ class SeamService : Service() {
             return START_NOT_STICKY
         }
         if (scope == null) startWork()
+        orb?.show() // every start checks the overlay permission again
         return START_STICKY
     }
 
     override fun onDestroy() {
+        orb?.hide()
+        orb = null
         wifiCallback?.let { connectivity().unregisterNetworkCallback(it) }
         wifiCallback = null
         multicastLock?.let { if (it.isHeld) it.release() }
@@ -147,6 +158,16 @@ class SeamService : Service() {
         s.launch(Dispatchers.IO) {
             // When the phone is in use the overlay (Task 12) shows arrivals instead.
             graph.inbox.arrivals.collect { item -> if (notifier.phoneIsAway()) notifier.show(item) }
+        }
+        val orb = OrbController(this, graph.prefs) { Log.i("SeamShare", "orb tap") } // Task 10 opens the Stage
+        this.orb = orb
+        s.launch(Dispatchers.Main) {
+            val nearby = withContext(Dispatchers.IO) { graph.discovery.devices } // first use reads the id from disk
+            combine(nearby, graph.trust.observe(), ::orbDimmed)
+                .distinctUntilChanged()
+                .flowOn(Dispatchers.Default)
+                .catch { e -> Log.w(TAG, "cannot follow nearby devices for the orb", e) } // the orb keeps its state
+                .collect { dimmed -> orb.setDimmed(dimmed) }
         }
     }
 

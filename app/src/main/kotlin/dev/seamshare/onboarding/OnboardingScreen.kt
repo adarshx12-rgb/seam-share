@@ -120,8 +120,9 @@ fun OnboardingScreen(graph: AppGraph, refreshKey: Int) {
     }
     val canTurnOn = grants.overlay && grants.localNetwork
 
-    // SeamShare left on: make sure the service runs (a second start is harmless).
-    LaunchedEffect(enabled) {
+    // SeamShare left on: make sure the service runs (a second start is harmless). Started again on
+    // every resume, so the orb appears once the overlay permission is granted in system settings.
+    LaunchedEffect(enabled, refreshKey) {
         if (enabled) SeamService.start(context)
     }
 
