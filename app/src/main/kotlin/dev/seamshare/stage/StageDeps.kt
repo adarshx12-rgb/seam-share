@@ -1,5 +1,7 @@
 package dev.seamshare.stage
 
+import android.content.Context
+import android.net.Uri
 import dev.seamshare.core.Endpoint
 import dev.seamshare.core.ItemBody
 import dev.seamshare.core.ItemMeta
@@ -9,6 +11,7 @@ import dev.seamshare.core.SendResult
 import dev.seamshare.data.ShelfItem
 import dev.seamshare.net.NearbyDevice
 import dev.seamshare.service.AppGraph
+import dev.seamshare.service.graph
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +48,15 @@ interface StageDeps {
     /** Adds a Shelf row. */
     suspend fun record(item: ShelfItem)
 
+    /** The Shelf, newest first, re-emitted on each change. */
+    val shelf: Flow<List<ShelfItem>>
+
+    /** Removes a Shelf row only: never the file it names. */
+    suspend fun deleteShelfRow(rowId: Long)
+
+    /** The card for a stored document [uri], built as for a picked one ([CardSource.fromUris]). Blocking I/O. */
+    fun cardFromUri(uri: String): Card
+
     fun nowMs(): Long
 
     /** Outlives the Stage: a send that has started finishes in it. */
@@ -56,7 +68,10 @@ interface StageDeps {
 
 /** [StageDeps] from the app's [AppGraph]. */
 @OptIn(ExperimentalCoroutinesApi::class)
-class GraphStageDeps(private val graph: AppGraph) : StageDeps {
+class GraphStageDeps(context: Context) : StageDeps {
+    private val app = context.applicationContext
+    private val graph: AppGraph = app.graph
+
     // Discovery reads the device id from disk on first use, so it is fetched off the main thread.
     override val nearby: Flow<List<NearbyDevice>> = flow { emit(graph.discovery) }.flowOn(Dispatchers.IO).flatMapLatest { it.devices }
 
@@ -76,6 +91,12 @@ class GraphStageDeps(private val graph: AppGraph) : StageDeps {
     override suspend fun record(item: ShelfItem) {
         graph.shelf.add(item)
     }
+
+    override val shelf: Flow<List<ShelfItem>> = graph.shelf.observe()
+
+    override suspend fun deleteShelfRow(rowId: Long) = graph.shelf.delete(rowId)
+
+    override fun cardFromUri(uri: String): Card = CardSource.fromUris(app, listOf(Uri.parse(uri)))
 
     override fun nowMs(): Long = graph.clock.nowMs()
 

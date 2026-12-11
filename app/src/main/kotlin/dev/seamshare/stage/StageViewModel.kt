@@ -26,7 +26,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.awaitCancellation
@@ -41,6 +44,12 @@ sealed interface SendPhase {
     object Idle : SendPhase
     data class Sending(val deviceId: String, val progress: Float) : SendPhase
     data class Done(val deviceId: String, val anyFailed: Boolean) : SendPhase
+}
+
+/** What became of a Shelf `Send again`: the sheet closes ([Resent]), or it says [message]. */
+enum class ShelfEvent(val message: String?) {
+    Resent(null),
+    FileGone("File no longer available"),
 }
 
 /** Pairing with a new phone from the branch view: none, waiting for [device]'s answer, or the outcome. */
@@ -90,6 +99,62 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     private val _pairing = MutableStateFlow<Pairing>(Pairing.Idle)
     val pairing: StateFlow<Pairing> = _pairing.asStateFlow()
     private var pairJob: Job? = null
+
+    private val _shelfLoaded = MutableStateFlow(false)
+
+    /** False until the Shelf was first read: the sheet says `Nothing shared yet` only after that. */
+    val shelfLoaded: StateFlow<Boolean> = _shelfLoaded.asStateFlow()
+
+    /** The Shelf, newest first; read off the main thread (empty if it cannot be read). */
+    val shelf: StateFlow<List<ShelfItem>> = deps.shelf
+        .catch { e -> Log.w(TAG, "cannot read the Shelf: ${e.javaClass.simpleName}"); emit(emptyList()) }
+        .onEach { _shelfLoaded.value = true }
+        .flowOn(deps.io)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _shelfEvent = MutableStateFlow<ShelfEvent?>(null)
+
+    /** The outcome of the last `Send again`, until [shelfEventHandled]. */
+    val shelfEvent: StateFlow<ShelfEvent?> = _shelfEvent.asStateFlow()
+
+    fun shelfEventHandled() {
+        _shelfEvent.value = null
+    }
+
+    /**
+     * `Send again`: [item]'s text (classified as a clipboard read is) or its document (built as a
+     * picked one is, so it must still open) becomes the card, and [shelfEvent] says
+     * [ShelfEvent.Resent]. A document that no longer opens leaves the card as it was and says
+     * [ShelfEvent.FileGone]. Ignored once a send has started.
+     */
+    fun resend(item: ShelfItem) {
+        if (_phase.value != SendPhase.Idle) return
+        val textual = item.kind == Kind.TEXT || item.kind == Kind.LINK
+        val text = item.text
+        val uri = item.uri
+        load(
+            accept = { card ->
+                val ready = card is Card.Ready
+                if (ready) clipboardWanted = false // chosen: the clipboard read on focus must not replace it
+                if (ready || !textual) _shelfEvent.value = if (ready) ShelfEvent.Resent else ShelfEvent.FileGone
+                ready
+            },
+        ) { if (textual) cardForText(text) else uri?.let(deps::cardFromUri) ?: Card.None }
+    }
+
+    /** Removes the Shelf row [rowId]; the file it names stays. */
+    fun deleteFromShelf(rowId: Long) {
+        deps.scope.launch(deps.io) {
+            try {
+                deps.deleteShelfRow(rowId)
+            } catch (e: Exception) {
+                Log.w(TAG, "cannot delete a Shelf row: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** Now, by the app's clock: the Shelf's relative times. */
+    fun nowMs(): Long = deps.nowMs()
 
     /** Counts [load] calls: only the newest one's card is shown. */
     private var generation = 0
@@ -208,9 +273,10 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     /**
      * Builds a card off the main thread and shows it. A newer [load] cancels this one (a copy
      * under way stops), and a card that arrives after a newer load, after a send started, or
-     * after the Stage is gone is released instead of shown.
+     * after the Stage is gone is released instead of shown. [accept] (main thread) may still turn
+     * down the newest card, which is then released and the card left as it was.
      */
-    fun load(build: () -> Card) {
+    fun load(accept: (Card) -> Boolean = { true }, build: () -> Card) {
         val gen = ++generation
         loadJob?.cancel()
         _preparing.value = true
@@ -233,7 +299,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
                 } finally {
                     watcher.cancel()
                 }
-                if (gen == generation && _phase.value == SendPhase.Idle) {
+                if (gen == generation && _phase.value == SendPhase.Idle && accept(built!!)) {
                     setCard(built!!)
                     taken = true
                 }

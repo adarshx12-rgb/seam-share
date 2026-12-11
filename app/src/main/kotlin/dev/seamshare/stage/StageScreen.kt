@@ -180,10 +180,27 @@ fun StageScreen(
                 TextButton(onClick = onAddFiles, enabled = !sending && !waiting) {
                     Text("+ Files", color = if (sending || waiting) Holo.Dim else Holo.Cyan)
                 }
-                TextButton(onClick = { onShowShelf(true) }) { Text("Shelf", color = Holo.Cyan) }
+                TextButton(onClick = { onShowShelf(true) }, enabled = !sending) {
+                    Text("Shelf", color = if (sending) Holo.Dim else Holo.Cyan)
+                }
             }
         }
-        if (showShelf) ShelfPlaceholder { onShowShelf(false) }
+    }
+
+    // The Shelf is for an idle Stage: `Send again` closes it, and so does a send that starts.
+    val shelfEvent by vm.shelfEvent.collectAsState()
+    LaunchedEffect(shelfEvent, showShelf, sending) {
+        if (sending && showShelf) onShowShelf(false)
+        if (shelfEvent == ShelfEvent.Resent) onShowShelf(false)
+        if (shelfEvent == ShelfEvent.Resent || (shelfEvent != null && !showShelf)) vm.shelfEventHandled()
+    }
+    if (showShelf && !sending) {
+        val shelf by vm.shelf.collectAsState()
+        val loaded by vm.shelfLoaded.collectAsState()
+        ShelfSheet(
+            shelf, loaded, shelfEvent, onEventShown = vm::shelfEventHandled, nowMs = vm::nowMs,
+            onResend = vm::resend, onDelete = vm::deleteFromShelf, onDismiss = { onShowShelf(false) },
+        )
     }
 
     // A phone that left the list takes its question with it: it must not come back by itself later.
@@ -377,20 +394,6 @@ private fun Thumbnail(uri: Uri) {
     bitmap?.let {
         Image(it.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.heightIn(max = 200.dp))
         Spacer(Modifier.height(8.dp))
-    }
-}
-
-/** TEMPORARY (replaced in Task 13): the Shelf sheet. */
-@Composable
-private fun ShelfPlaceholder(onDismiss: () -> Unit) {
-    BackHandler(onBack = onDismiss)
-    Box(
-        Modifier.fillMaxSize().clickable(remember { MutableInteractionSource() }, indication = null, onClick = onDismiss),
-        contentAlignment = Alignment.BottomCenter,
-    ) {
-        HoloCard(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
-            Text("Shelf comes next", color = Holo.Cyan)
-        }
     }
 }
 

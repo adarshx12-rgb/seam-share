@@ -33,7 +33,7 @@ import dev.seamshare.service.graph
  * Never returns a result (a `PROCESS_TEXT` caller keeps its text).
  */
 class StageActivity : ComponentActivity() {
-    private val vm: StageViewModel by viewModels { viewModelFactory { initializer { StageViewModel(GraphStageDeps(applicationContext.graph)) } } }
+    private val vm: StageViewModel by viewModels { viewModelFactory { initializer { StageViewModel(GraphStageDeps(applicationContext)) } } }
 
     private var showShelf by mutableStateOf(false)
 
@@ -54,11 +54,10 @@ class StageActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // A fresh launch, or one restored after process death (a new view model that has nothing):
         // the launching intent supplies the card, so a restored share is not lost to the clipboard.
-        if (savedInstanceState == null || vm.isUntouched()) accept(intent)
-        savedInstanceState?.let {
-            showShelf = it.getBoolean(KEY_SHELF)
-            pickerOpen = it.getBoolean(KEY_PICKER)
-        }
+        val shelfExtra = if (savedInstanceState == null || vm.isUntouched()) accept(intent) else false
+        // EXTRA_OPEN_SHELF opens the Shelf once: a restored Stage keeps the sheet as the user left it.
+        showShelf = shelfOpenOnCreate(shelfExtra, savedInstanceState?.takeIf { it.containsKey(KEY_SHELF) }?.getBoolean(KEY_SHELF))
+        savedInstanceState?.let { pickerOpen = it.getBoolean(KEY_PICKER) }
         // Not a launcher activity, so Back finishes it; said here so it never just moves the task back.
         onBackPressedDispatcher.addCallback(this) { finish() }
         setContent {
@@ -86,7 +85,7 @@ class StageActivity : ComponentActivity() {
         super.onNewIntent(intent)
         if (!vm.acceptsLaunch()) return // a send under way keeps its card
         setIntent(intent)
-        accept(intent)
+        showShelf = accept(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -189,9 +188,12 @@ class StageActivity : ComponentActivity() {
         }
     }
 
-    /** A share or selected text supplies the card; any other launch reads the clipboard on focus. */
-    private fun accept(intent: Intent) {
-        showShelf = try {
+    /**
+     * A share or selected text supplies the card; any other launch reads the clipboard on focus.
+     * Returns whether the launch asks for the Shelf ([EXTRA_OPEN_SHELF]).
+     */
+    private fun accept(intent: Intent): Boolean {
+        val openShelf = try {
             intent.getBooleanExtra(EXTRA_OPEN_SHELF, false)
         } catch (e: RuntimeException) { // a malformed extras parcel
             Log.w(TAG, "ignoring unreadable extras: ${e.javaClass.simpleName}")
@@ -205,6 +207,7 @@ class StageActivity : ComponentActivity() {
         } else {
             vm.clipboardWanted = true
         }
+        return openShelf
     }
 
     companion object {

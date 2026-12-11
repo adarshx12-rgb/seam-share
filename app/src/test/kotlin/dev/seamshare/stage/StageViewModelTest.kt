@@ -88,6 +88,16 @@ class StageViewModelTest {
         }
         override fun nowMs() = 1_234L
 
+        val shelfFlow = MutableStateFlow<List<ShelfItem>>(emptyList())
+        val deleted: MutableList<Long> = Collections.synchronizedList(ArrayList())
+        val cardsFor: MutableMap<String, () -> Card> = Collections.synchronizedMap(HashMap())
+        override val shelf get() = shelfFlow
+        override suspend fun deleteShelfRow(rowId: Long) {
+            deleted += rowId
+            shelfFlow.value = shelfFlow.value.filter { it.rowId != rowId }
+        }
+        override fun cardFromUri(uri: String): Card = cardsFor[uri]?.invoke() ?: Card.Unreadable("Couldn't read that file")
+
         /** The test's own threads: shut down after each test, so none can outlive a failure. */
         val threads: ExecutorService = Executors.newCachedThreadPool { r -> Thread(r, "stage-test").apply { isDaemon = true } }
         override val io = threads.asCoroutineDispatcher()
@@ -399,6 +409,110 @@ class StageViewModelTest {
         vm.done()
         assertEquals(PeerStatus.TRUSTED, deps.peer("n")?.status)
         assertEquals(1, deps.sent.size)
+    }
+
+    // --- the Shelf ---
+
+    private fun row(rowId: Long, kind: Kind, text: String? = null, uri: String? = null, direction: Direction = Direction.RECEIVED) =
+        ShelfItem(
+            rowId = rowId, direction = direction, peerId = "b", peerName = "Bee", kind = kind, name = if (text != null) "Text" else "photo.jpg",
+            size = 3, mime = if (text != null) "text/plain" else "image/jpeg", text = text, uri = uri, state = ShelfState.OK, atMs = 1,
+        )
+
+    @Test
+    fun theShelfFollowsTheRepository() {
+        val vm = StageViewModel(deps)
+        val rows = listOf(row(2, Kind.TEXT, text = "b"), row(1, Kind.TEXT, text = "a"))
+        deps.shelfFlow.value = rows
+        idleUntil { vm.shelf.value == rows }
+        assertTrue(vm.shelfLoaded.value)
+    }
+
+    @Test
+    fun sendAgainOfATextMakesItTheCardAndClosesTheSheet() {
+        val vm = StageViewModel(deps)
+        vm.setCard(cardOf(listOf(text("old"))))
+        vm.resend(row(1, Kind.TEXT, text = "meet at 6"))
+        idleUntil { vm.shelfEvent.value != null }
+        assertEquals(ShelfEvent.Resent, vm.shelfEvent.value)
+        val card = vm.card.value as Card.Ready
+        assertEquals("meet at 6", card.label)
+        assertEquals(Kind.TEXT, card.items.single().meta.kind)
+        assertFalse(vm.clipboardWanted) // the clipboard read that follows must not replace it
+        vm.shelfEventHandled()
+        assertNull(vm.shelfEvent.value)
+    }
+
+    @Test
+    fun sendAgainOfALinkIsClassifiedLikeAClipboardRead() {
+        val vm = StageViewModel(deps)
+        vm.resend(row(1, Kind.LINK, text = "https://example.com/a"))
+        idleUntil { vm.shelfEvent.value != null }
+        assertEquals(Kind.LINK, (vm.card.value as Card.Ready).items.single().meta.kind)
+    }
+
+    @Test
+    fun sendAgainOfAFileBuildsTheCardFromItsUri() {
+        val vm = StageViewModel(deps)
+        val fresh = cardOf(listOf(file("photo.jpg", 3)))
+        deps.cardsFor["content://media/1"] = { fresh }
+        vm.resend(row(1, Kind.IMAGE, uri = "content://media/1"))
+        idleUntil { vm.shelfEvent.value != null }
+        assertEquals(ShelfEvent.Resent, vm.shelfEvent.value)
+        assertSame(fresh, vm.card.value)
+    }
+
+    @Test
+    fun sendAgainOfAFileThatNoLongerOpensLeavesTheCardAndSaysSo() {
+        val vm = StageViewModel(deps)
+        val kept = cardOf(listOf(text("keep me")))
+        vm.setCard(kept)
+        vm.clipboardWanted = true
+        vm.resend(row(1, Kind.FILE, uri = "content://gone/1", direction = Direction.SENT))
+        idleUntil { vm.shelfEvent.value != null }
+        assertEquals(ShelfEvent.FileGone, vm.shelfEvent.value)
+        assertEquals("File no longer available", ShelfEvent.FileGone.message)
+        assertSame(kept, vm.card.value)
+        assertFalse(vm.preparing.value)
+        assertTrue(vm.clipboardWanted) // nothing was chosen: the clipboard may still supply the card
+    }
+
+    @Test
+    fun sendAgainOfAFileWithoutAUriSaysSo() {
+        val vm = StageViewModel(deps)
+        vm.resend(row(1, Kind.FILE, uri = null, direction = Direction.SENT))
+        idleUntil { vm.shelfEvent.value != null }
+        assertEquals(ShelfEvent.FileGone, vm.shelfEvent.value)
+        assertSame(Card.None, vm.card.value)
+    }
+
+    @Test
+    fun sendAgainWhileSendingDoesNothing() {
+        val vm = ready(text("one"))
+        val gate = CompletableDeferred<Unit>().also { deps.gate = it }
+        vm.sendTo("b")
+        val before = vm.card.value
+        vm.resend(row(1, Kind.TEXT, text = "other"))
+        assertFalse(vm.preparing.value)
+        assertSame(before, vm.card.value)
+        gate.complete(Unit)
+        vm.done()
+        assertNull(vm.shelfEvent.value)
+    }
+
+    @Test
+    fun deleteRemovesTheRowOnlyAndNeverTheFile() {
+        val saved = File.createTempFile("shelf", ".jpg").apply { writeBytes(byteArrayOf(1, 2, 3)); deleteOnExit() }
+        val photo = row(5, Kind.IMAGE, uri = Uri.fromFile(saved).toString())
+        val other = row(4, Kind.TEXT, text = "x")
+        deps.shelfFlow.value = listOf(photo, other)
+        val vm = StageViewModel(deps)
+        idleUntil { vm.shelf.value.size == 2 }
+        vm.deleteFromShelf(5)
+        idleUntil { vm.shelf.value == listOf(other) }
+        assertEquals(listOf(5L), deps.deleted.toList())
+        assertTrue(saved.exists())
+        assertEquals(3L, saved.length())
     }
 
     @Test

@@ -99,7 +99,7 @@ internal fun previewText(text: String): String {
 }
 
 /** [s] in at most [max] chars, the last an ellipsis when cut; never splits a surrogate pair. */
-private fun cutAt(s: String, max: Int): String {
+internal fun cutAt(s: String, max: Int): String {
     if (s.length <= max) return s
     val end = if (Character.isHighSurrogate(s[max - 2])) max - 2 else max - 1
     return s.substring(0, end) + "…"
