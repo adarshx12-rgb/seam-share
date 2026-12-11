@@ -53,14 +53,24 @@ class StageViewModelTest {
         var gate: CompletableDeferred<Unit>? = null
         var pairResult: PairResult = PairResult.Refused
 
+        /** Holds [pair] until completed. */
+        var pairGate: CompletableDeferred<Unit>? = null
+        @Volatile var trustFails = false
+        val trustCalls: MutableList<String> = Collections.synchronizedList(ArrayList())
+
         override val nearby get() = nearbyFlow
         override fun nearbyNow() = nearbyFlow.value
         override val known get() = knownFlow
         override fun peer(id: String) = knownFlow.value.firstOrNull { it.id == id }
         override fun trust(id: String, name: String, secret: ByteArray) {
+            trustCalls += id
+            if (trustFails) throw IllegalStateException("database is full")
             knownFlow.value = knownFlow.value + Peer(id, name, PeerStatus.TRUSTED, secret)
         }
-        override suspend fun pair(target: Endpoint) = pairResult
+        override suspend fun pair(target: Endpoint): PairResult {
+            pairGate?.await()
+            return pairResult
+        }
         override suspend fun send(target: Endpoint, secret: ByteArray, meta: ItemMeta, body: ItemBody, onProgress: (Long, Long) -> Unit): SendResult {
             gate?.await()
             sent += meta
@@ -247,6 +257,91 @@ class StageViewModelTest {
         vm.sendTo("b")
         vm.done()
         assertEquals(listOf(false, false, false), deps.sent.map { it.more })
+    }
+
+    private val newcomer = NearbyDevice("n", "Newcomer", Endpoint("10.0.0.5", 4000), visible = true)
+
+    /** A Stage with a card, the branch open and an attempt with [newcomer] waiting at [FakeDeps.pairGate]. */
+    private fun waitingForNewcomer(answer: PairResult): Pair<StageViewModel, CompletableDeferred<Unit>> {
+        deps.nearbyFlow.value = listOf(newcomer)
+        val vm = StageViewModel(deps)
+        vm.setCard(cardOf(listOf(text("hi"))))
+        idleUntil { vm.strangers.value.isNotEmpty() }
+        vm.showBranch(true)
+        deps.pairResult = answer
+        val gate = CompletableDeferred<Unit>().also { deps.pairGate = it }
+        vm.shareWithNew(newcomer)
+        assertEquals(Pairing.Waiting(newcomer), vm.pairing.value)
+        return vm to gate
+    }
+
+    /**
+     * Lets the answer through and waits until the view model has handled it on the main thread. A
+     * send would have left [SendPhase.Idle] right there, so `phase == Idle` afterwards means none started.
+     */
+    private fun answer(vm: StageViewModel, gate: CompletableDeferred<Unit>) {
+        gate.complete(Unit)
+        idleUntil { vm.pairing.value !is Pairing.Waiting }
+    }
+
+    @Test
+    fun alwaysTrustArrivingAfterTheStageWasLeftIsStoredButSendsNothing() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Allowed(PeerInfo("n", "Newcomer"), ByteArray(32) { 3 }, always = true))
+        vm.setStagePresent(false)
+        answer(vm, gate)
+        assertEquals(PeerStatus.TRUSTED, deps.peer("n")?.status)
+        assertTrue(deps.sent.isEmpty())
+        assertSame(SendPhase.Idle, vm.phase.value)
+    }
+
+    @Test
+    fun justThisOnceArrivingAfterTheStageWasLeftStoresAndSendsNothing() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Allowed(PeerInfo("n", "Newcomer"), ByteArray(32) { 3 }, always = false))
+        vm.setStagePresent(false)
+        answer(vm, gate)
+        assertTrue(deps.trustCalls.isEmpty())
+        assertTrue(deps.sent.isEmpty())
+        assertSame(SendPhase.Idle, vm.phase.value)
+    }
+
+    @Test
+    fun justThisOnceStoresNothing() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Allowed(PeerInfo("n", "Newcomer"), ByteArray(32) { 3 }, always = false))
+        answer(vm, gate)
+        vm.done()
+        assertTrue(deps.trustCalls.isEmpty())
+        assertEquals(1, deps.sent.size)
+    }
+
+    @Test
+    fun theIdCheckComesBeforeAnyStore() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Allowed(PeerInfo("someone-else", "Newcomer"), ByteArray(32), always = true))
+        answer(vm, gate)
+        assertTrue(deps.trustCalls.isEmpty())
+        assertEquals(Pairing.Said("Newcomer declined"), vm.pairing.value)
+    }
+
+    @Test
+    fun aStoreThatFailsSaysSoAndSendsNothing() {
+        deps.trustFails = true
+        val (vm, gate) = waitingForNewcomer(PairResult.Allowed(PeerInfo("n", "Newcomer"), ByteArray(32) { 3 }, always = true))
+        answer(vm, gate)
+        assertEquals(Pairing.Said("Couldn't save Newcomer"), vm.pairing.value)
+        assertEquals(listOf("n"), deps.trustCalls.toList())
+        assertTrue(deps.sent.isEmpty())
+        assertSame(SendPhase.Idle, vm.phase.value)
+    }
+
+    @Test
+    fun closingTheBranchViewWhileWaitingKeepsTheAttempt() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Allowed(PeerInfo("n", "Newcomer"), ByteArray(32) { 3 }, always = true))
+        vm.showBranch(false)
+        assertTrue(vm.branchOpen.value)
+        assertEquals(Pairing.Waiting(newcomer), vm.pairing.value)
+        answer(vm, gate)
+        vm.done()
+        assertEquals(PeerStatus.TRUSTED, deps.peer("n")?.status)
+        assertEquals(1, deps.sent.size)
     }
 
     @Test

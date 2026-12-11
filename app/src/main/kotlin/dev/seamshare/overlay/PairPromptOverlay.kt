@@ -15,6 +15,9 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
@@ -53,11 +56,14 @@ import kotlin.math.min
  * this phone?` with `Just this once`, `Always trust` and `Block`.
  *
  * Unlocked with the screen on, it is a card at the top of the screen in an overlay window that
- * takes touches but never focus (the keyboard stays with the app). Locked, with the screen off,
- * or without the overlay permission, it is a high-importance notification whose actions reach
- * [PairPromptReceiver] with a random per-request token. A swipe, 60 s without an answer,
- * cancellation or [close] count as no answer. One prompt at a time per process: a second [ask]
- * while one is open gets null at once.
+ * takes touches but never focus (the keyboard stays with the app); its answers stay disabled for
+ * [ANSWER_ARM_MS] after it appears and ignore touches through other windows. Locked, with the
+ * screen off, or without the overlay permission, it is a high-importance notification whose
+ * actions reach [PairPromptReceiver] with a random per-request token; see [promptForm] (on a
+ * locked Android 10–11 phone it offers only `Block`, and unlocking brings up the card). A swipe,
+ * 60 s without an answer, cancellation or [close] count as no answer. One prompt at a time per
+ * process: a second [ask] while one is open gets null at once, as does one refused by the
+ * [PromptThrottle] or made after [close]; those show nothing.
  *
  * [ask] may be called from any thread; window and notification work runs on the main thread.
  */
@@ -67,9 +73,15 @@ class PairPromptOverlay(
     private val timeoutMs: Long = TIMEOUT_MS,
     /** Where window and notification work runs: the main thread. */
     private val ui: CoroutineContext = Dispatchers.Main.immediate,
+    /** Process-wide by default, so a restarted service does not reset it. */
+    private val throttle: PromptThrottle = sharedThrottle,
 ) : PairPrompter {
     private val app = context.applicationContext
     private val notifications = app.getSystemService(NotificationManager::class.java)
+    private val main = Handler(Looper.getMainLooper())
+
+    /** Set by [close]: the service is stopping, and no prompt opens any more. */
+    @Volatile private var closed = false
 
     /** Android 11+: a window context for overlay windows, as the orb uses. */
     private val windowContext: Context by lazy {
@@ -87,33 +99,48 @@ class PairPromptOverlay(
         val answer = CompletableDeferred<PairDecision?>()
         var hints: List<String> = emptyList()
         var card: View? = null
+        var buttons: List<Button> = emptyList()
+        var arm: Runnable? = null
         var screenOff: BroadcastReceiver? = null
+        var userPresent: BroadcastReceiver? = null
         var intents: List<PendingIntent> = emptyList()
     }
 
     override suspend fun ask(from: PeerInfo): PairDecision? {
+        if (closed) return null
         val request = Request(this, from, newPromptToken())
         if (!open.compareAndSet(null, request)) return null
+        // After the claim, so a close() racing with this ask either sees the request or is seen here.
+        if (closed || !throttle.mayStart()) {
+            open.compareAndSet(request, null)
+            return null
+        }
+        var answered = false
         try {
             request.hints = hintsFor(from)
             withContext(ui) { show(request) }
-            return withTimeoutOrNull(timeoutMs) { request.answer.await() }
+            return withTimeoutOrNull(timeoutMs) { request.answer.await() }.also { answered = it != null }
         } finally {
             try {
                 withContext(NonCancellable + ui) { remove(request) }
             } finally {
                 // Reached even when the return from withContext throws (the caller was cancelled):
                 // otherwise every later request would get no answer.
+                throttle.ended(answered)
                 open.compareAndSet(request, null)
             }
         }
     }
 
-    /** The service is stopping: an open prompt is removed and answered with nothing. Main thread. */
+    /**
+     * The service is stopping: later requests get no answer without a prompt, and an open prompt is
+     * answered with nothing (and removed). Any thread.
+     */
     fun close() {
+        closed = true
         val request = open.get()?.takeIf { it.owner === this } ?: return
         request.answer.complete(null)
-        remove(request)
+        if (Looper.myLooper() == Looper.getMainLooper()) remove(request) else main.post { remove(request) }
     }
 
     private suspend fun hintsFor(from: PeerInfo): List<String> =
@@ -129,18 +156,52 @@ class PairPromptOverlay(
     /** Main thread. */
     private fun show(request: Request) {
         if (request.answer.isCompleted) return
-        if (!phoneIsAway(app) && showCard(request)) return
+        val form = promptForm(phoneIsAway(app), Settings.canDrawOverlays(app), Build.VERSION.SDK_INT)
+        if (form == PromptForm.CARD && showCard(request)) return
         notify(request)
     }
 
     /** Main thread. Idempotent. */
     private fun remove(request: Request) {
         removeCard(request)
+        stopWatchingUnlock(request)
+        cancelNotification(request)
+    }
+
+    private fun cancelNotification(request: Request) {
         if (request.intents.isNotEmpty()) {
             notifications.cancel(NOTIFICATION_ID)
             request.intents.forEach { it.cancel() } // a late tap on a stale action does nothing
             request.intents = emptyList()
         }
+    }
+
+    /**
+     * A `Block`-only notification is up (a locked Android 10–11 phone): when the phone is unlocked
+     * while the request is still open, the question moves to the card, with all three answers.
+     */
+    private fun watchUnlock(request: Request) {
+        if (request.userPresent != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (request.answer.isCompleted || request.card != null) return
+                if (!showCard(request)) return // no overlay: the notification stays
+                stopWatchingUnlock(request)
+                cancelNotification(request)
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            app.registerReceiver(receiver, filter)
+        }
+        request.userPresent = receiver
+    }
+
+    private fun stopWatchingUnlock(request: Request) {
+        request.userPresent?.let { app.unregisterReceiver(it) }
+        request.userPresent = null
     }
 
     // --- the card (unlocked, screen on) ---
@@ -166,11 +227,20 @@ class PairPromptOverlay(
             return false
         }
         request.card = card
+        // The answers wake up a moment after the card appears: a tap meant for the app below is not an answer.
+        val arm = Runnable {
+            request.arm = null
+            request.buttons.forEach { it.isEnabled = true; it.alpha = 1f }
+        }
+        request.arm = arm
+        main.postDelayed(arm, ANSWER_ARM_MS)
         card.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {}
             override fun onViewDetachedFromWindow(v: View) {
                 if (request.card !== v) return // removed by us
                 request.card = null // removed by the system (the permission went away): no answer
+                request.arm?.let(main::removeCallbacks)
+                request.arm = null
                 stopWatchingScreen(request)
                 request.answer.complete(null)
             }
@@ -201,8 +271,11 @@ class PairPromptOverlay(
 
     private fun removeCard(request: Request) {
         stopWatchingScreen(request)
+        request.arm?.let(main::removeCallbacks)
+        request.arm = null
         val card = request.card ?: return
         request.card = null
+        request.buttons = emptyList()
         try {
             wm.removeViewImmediate(card)
         } catch (e: RuntimeException) { // already gone
@@ -214,7 +287,8 @@ class PairPromptOverlay(
         val ctx = windowContext
         fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, ctx.resources.displayMetrics).toInt()
         fun answer(decision: PairDecision?) {
-            if (request.card != null) request.answer.complete(decision)
+            // A swipe (null) counts at once; a button only once the card is armed.
+            if (request.card != null && (decision == null || request.arm == null)) request.answer.complete(decision)
         }
         val cyan = Holo.Cyan.toArgb()
         val card = SwipeCard(ctx) { answer(null) }.apply {
@@ -236,17 +310,21 @@ class PairPromptOverlay(
             card.addView(text(hint, 13f).apply { setTextColor(Holo.Alert.toArgb()); setPadding(0, dp(6f), 0, 0) })
         }
         val buttons = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8f), 0, 0) }
-        for ((label, decision) in listOf("Just this once" to PairDecision.ONCE, "Always trust" to PairDecision.ALWAYS, "Block" to PairDecision.BLOCK)) {
-            buttons.addView(
-                Button(ctx, null, android.R.attr.borderlessButtonStyle).apply {
-                    text = label
-                    isAllCaps = false
-                    setTextColor(cyan)
-                    minHeight = dp(48f)
-                    setOnClickListener { answer(decision) }
-                },
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-            )
+        val answers = listOf("Just this once" to PairDecision.ONCE, "Always trust" to PairDecision.ALWAYS, "Block" to PairDecision.BLOCK)
+        request.buttons = answers.map { (label, decision) ->
+            Button(ctx, null, android.R.attr.borderlessButtonStyle).apply {
+                text = label
+                isAllCaps = false
+                setTextColor(cyan)
+                minHeight = dp(48f)
+                // Disabled until armed; and a tap through another window (fully or partly over this
+                // one) is not the user's answer.
+                isEnabled = false
+                alpha = DISARMED_ALPHA
+                filterTouchesWhenObscured = true
+                setOnTouchListener { _, ev -> ev.flags and OBSCURED_FLAGS != 0 }
+                setOnClickListener { answer(decision) }
+            }.also { buttons.addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
         }
         card.addView(buttons)
         // The card floats a little below the top edge and in from the sides.
@@ -304,6 +382,8 @@ class PairPromptOverlay(
     // --- the notification (locked, screen off, or no overlay permission) ---
 
     private fun notify(request: Request) {
+        val blockOnly = promptForm(phoneIsAway(app), canOverlay = false, Build.VERSION.SDK_INT) == PromptForm.NOTIFICATION_BLOCK_ONLY
+        if (blockOnly) watchUnlock(request) // even without notifications, unlocking brings the card
         if (!canNotify()) {
             Log.i(TAG, "notifications are off: the request goes unanswered")
             return
@@ -318,7 +398,7 @@ class PairPromptOverlay(
                 Triple("Just this once", PairDecision.ONCE, true),
                 Triple("Always trust", PairDecision.ALWAYS, true),
                 Triple("Block", PairDecision.BLOCK, false),
-            ).map { (title, decision, needsUnlock) ->
+            ).filter { (_, decision, _) -> !blockOnly || decision == PairDecision.BLOCK }.map { (title, decision, needsUnlock) ->
                 val intent = pendingAnswer(request.token, decision.name)
                 intent to Notification.Action.Builder(icon, title, intent).apply {
                     // Allowing from a locked phone needs it unlocked first; blocking does not.
@@ -326,15 +406,13 @@ class PairPromptOverlay(
                 }.build()
             }
             request.intents = actions.map { it.first } + dismiss
-            val hints = request.hints.joinToString("\n")
+            val notice = promptNotice(request.from, request.hints, blockOnly)
             val notification = Notification.Builder(app, CHANNEL_ID)
                 .setSmallIcon(icon)
-                .setContentTitle(promptQuestion(request.from))
+                .setContentTitle(notice.title)
                 .apply {
-                    if (hints.isNotEmpty()) {
-                        setContentText(hints)
-                        setStyle(Notification.BigTextStyle().bigText(hints))
-                    }
+                    notice.text?.let(::setContentText)
+                    notice.bigText?.let { setStyle(Notification.BigTextStyle().bigText(it)) }
                     actions.forEach { addAction(it.second) }
                 }
                 .setDeleteIntent(dismiss) // swiped away: no answer
@@ -370,6 +448,13 @@ class PairPromptOverlay(
         private const val NOTIFICATION_ID = 2
         private const val DISMISS = "DISMISS"
         private const val TAG = "SeamPrompt"
+        private const val DISARMED_ALPHA = 0.4f
+
+        /** A touch that went through another window lying over the card, fully or in part. */
+        private const val OBSCURED_FLAGS = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
+
+        /** Prompts are throttled per process, whichever service instance asks. */
+        private val sharedThrottle = PromptThrottle(SystemClock::elapsedRealtime)
 
         /** The open request, process-wide, so [PairPromptReceiver] can reach it. */
         private val open = AtomicReference<Request?>(null)

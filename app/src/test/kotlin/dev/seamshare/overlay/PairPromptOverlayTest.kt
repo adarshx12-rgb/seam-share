@@ -9,6 +9,12 @@ import android.content.ComponentName
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.Button
 import androidx.test.core.app.ApplicationProvider
 import dev.seamshare.core.PairDecision
 import dev.seamshare.core.Peer
@@ -33,6 +39,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowSettings
+import java.time.Duration
 
 /** The locked-phone form: a notification whose actions reach [PairPromptReceiver] with a token. */
 @OptIn(ExperimentalCoroutinesApi::class) // Deferred.getCompleted
@@ -78,8 +86,12 @@ class PairPromptOverlayTest {
      * Robolectric gives each test a fresh main looper while `Dispatchers.Main` keeps a handler on
      * the first one, so the prompt's main-thread work goes through this test's looper explicitly.
      */
-    private fun prompter(known: TrustStore, timeoutMs: Long = PairPromptOverlay.TIMEOUT_MS) =
-        PairPromptOverlay(app, known, timeoutMs, Handler(Looper.getMainLooper()).asCoroutineDispatcher())
+    private fun prompter(
+        known: TrustStore,
+        timeoutMs: Long = PairPromptOverlay.TIMEOUT_MS,
+        // Each read an hour later: these tests ask again at once, which the real throttle would refuse.
+        throttle: PromptThrottle = PromptThrottle(object : () -> Long { var t = 0L; override fun invoke() = (t++) * 3_600_000 }),
+    ) = PairPromptOverlay(app, known, timeoutMs, Handler(Looper.getMainLooper()).asCoroutineDispatcher(), throttle)
 
     private fun posted(): Notification? = shadowOf(notifications).allNotifications.singleOrNull()
 
@@ -214,10 +226,111 @@ class PairPromptOverlayTest {
     }
 
     @Test
-    fun anAlreadyTrustedIdShowsTheHint() {
+    fun anAlreadyTrustedIdPutsTheHintOnTheFirstLine() {
         val pending = ask(prompter(Known(Peer("p", "Pixel", PeerStatus.TRUSTED, ByteArray(32)))))
-        val text = posted()!!.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()
-        assertTrue(text, text.contains(ALREADY_TRUSTED_HINT))
+        val n = posted()!!
+        assertEquals(ALREADY_TRUSTED_LINE, n.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertEquals("Allow Pixel to share with this phone?", n.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals("Allow Pixel to share with this phone?", n.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString())
         pending.cancel()
+    }
+
+    @Test
+    fun aThrottledRequestShowsNothing() {
+        val throttle = PromptThrottle { 0L }.apply { ended(answered = true) } // a prompt just closed
+        val pending = scope.async { prompter(Known(), throttle = throttle).ask(PeerInfo("p", "Pixel")) }
+        idleUntil { pending.isCompleted }
+        assertNull(pending.getCompleted())
+        assertNull(posted())
+    }
+
+    @Test
+    fun afterCloseARequestShowsNothing() {
+        val overlay = prompter(Known())
+        overlay.close()
+        val pending = scope.async { overlay.ask(PeerInfo("p", "Pixel")) }
+        idleUntil { pending.isCompleted }
+        assertNull(pending.getCompleted())
+        assertNull(posted())
+    }
+
+    // --- the card (unlocked) ---
+
+    private fun unlockWithOverlays() {
+        shadowOf(app.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(false)
+        ShadowSettings.setCanDrawOverlays(true)
+    }
+
+    /** The request card's window, read from the framework's own window list. */
+    private fun card(): View? {
+        val global = Class.forName("android.view.WindowManagerGlobal")
+        val instance = global.getMethod("getInstance").invoke(null)
+        val views = global.getDeclaredField("mViews").apply { isAccessible = true }.get(instance) as List<*>
+        return views.filterIsInstance<View>()
+            .singleOrNull { (it.layoutParams as? WindowManager.LayoutParams)?.title?.toString() == "SeamShare request" }
+    }
+
+    private fun View.button(label: String): Button? = when {
+        this is Button && text.toString() == label -> this
+        this is ViewGroup -> (0 until childCount).firstNotNullOfOrNull { getChildAt(it).button(label) }
+        else -> null
+    }
+
+    private fun askWithCard(overlay: PairPromptOverlay): Deferred<PairDecision?> =
+        scope.async { overlay.ask(PeerInfo("p", "Pixel")) }.also { idleUntil { card() != null } }
+
+    @Test
+    fun theCardsAnswersWakeAfter800ms() {
+        unlockWithOverlays()
+        val pending = askWithCard(prompter(Known()))
+        val always = card()!!.button("Always trust")!!
+        assertFalse(always.isEnabled)
+        assertTrue(always.filterTouchesWhenObscured)
+        always.performClick() // too early: not an answer
+        Thread.sleep(50) // an answer would end the request on another thread
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ANSWER_ARM_MS - 1))
+        Thread.sleep(50)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(pending.isCompleted)
+        assertTrue(card() != null)
+        assertFalse(always.isEnabled)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1))
+        assertTrue(always.isEnabled)
+        always.performClick()
+        idleUntil { pending.isCompleted && card() == null }
+        assertEquals(PairDecision.ALWAYS, pending.getCompleted())
+    }
+
+    @Test
+    fun aTouchThroughAnotherWindowIsNotAnAnswer() {
+        unlockWithOverlays()
+        val pending = askWithCard(prompter(Known()))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ANSWER_ARM_MS))
+        val once = card()!!.button("Just this once")!!
+        for (flag in listOf(MotionEvent.FLAG_WINDOW_IS_OBSCURED, MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED)) {
+            once.dispatchTouchEvent(touch(MotionEvent.ACTION_DOWN, flag))
+            once.dispatchTouchEvent(touch(MotionEvent.ACTION_UP, flag))
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(pending.isCompleted)
+        once.dispatchTouchEvent(touch(MotionEvent.ACTION_DOWN, 0))
+        once.dispatchTouchEvent(touch(MotionEvent.ACTION_UP, 0))
+        idleUntil { pending.isCompleted }
+        assertEquals(PairDecision.ONCE, pending.getCompleted())
+    }
+
+    private fun touch(action: Int, flags: Int): MotionEvent {
+        val props = arrayOf(MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply { x = 1f; y = 1f })
+        return MotionEvent.obtain(0, 0, action, 1, props, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, flags)
+    }
+
+    @Test
+    fun aCardRemovedByTheSystemIsNoAnswer() {
+        unlockWithOverlays()
+        val pending = askWithCard(prompter(Known()))
+        app.getSystemService(WindowManager::class.java).removeViewImmediate(card()!!)
+        idleUntil { pending.isCompleted }
+        assertNull(pending.getCompleted())
     }
 }

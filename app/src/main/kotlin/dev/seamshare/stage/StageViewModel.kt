@@ -103,40 +103,68 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     fun isUntouched(): Boolean =
         _card.value == Card.None && !_preparing.value && _phase.value == SendPhase.Idle && clipboardWanted
 
+    /** False once the Stage was left (stopped for good, or this view model cleared). Main thread. */
+    private var stagePresent = true
+
     /**
-     * Opens or closes the branch view; the last outcome is forgotten either way, and closing it
-     * stops an attempt still waiting for an answer.
+     * Opens or closes the branch view; the last outcome is forgotten either way. While an attempt
+     * waits for an answer the view stays open (and its ends disabled) until the answer comes.
      */
     fun showBranch(open: Boolean) {
-        if (!open) cancelPairing()
+        if (!open && _pairing.value is Pairing.Waiting) return
         _branchOpen.value = open
         if (_pairing.value is Pairing.Said) _pairing.value = Pairing.Idle
+    }
+
+    /** The Stage came back to the screen ([present]) or was left: an answer arriving meanwhile sends nothing. */
+    fun setStagePresent(present: Boolean) {
+        stagePresent = present
     }
 
     /**
      * Asks [device] to pair, then on `Allowed` sends the current card with the returned secret
      * (storing the peer first when the answer is `Always trust`). One attempt at a time; none
-     * while a send runs. Runs in the view model's scope: leaving the Stage cancels it. [pairing]
-     * follows it; [onDone] gets the result (an answer for another id counts as `Refused`).
+     * while a send runs. Once started it runs to its result in [StageDeps.scope], like a send:
+     * leaving the Stage does not cancel it, so both phones agree. If the Stage was left when the
+     * result comes, an `Always trust` answer is still stored and nothing is sent. A store that
+     * fails says `Couldn't save <name>` and sends nothing. [pairing] follows it; [onDone] gets the
+     * result on the main thread (an answer for another id counts as `Refused`).
      */
     fun shareWithNew(device: NearbyDevice, onDone: (PairResult) -> Unit = {}) {
         if (pairJob?.isActive == true || _phase.value != SendPhase.Idle) return
         _pairing.value = Pairing.Waiting(device)
-        pairJob = viewModelScope.launch {
-            val result = try {
-                checkedPairResult(pairOrUnreachable(device), device.id)
+        pairJob = deps.scope.launch {
+            var result: PairResult = PairResult.Unreachable
+            var stored = true
+            try {
+                // The id check first: an answer for someone else is never stored.
+                result = checkedPairResult(pairOrUnreachable(device), device.id)
+                val allowed = result as? PairResult.Allowed
+                if (allowed != null && allowed.always) stored = storeTrusted(allowed)
             } finally {
-                if (_pairing.value == Pairing.Waiting(device)) _pairing.value = Pairing.Idle // also when cancelled
+                val r = result
+                val ok = stored
+                main.post { finishPairing(device, r, ok, onDone) }
             }
-            if (result is PairResult.Allowed && result.always) storeTrusted(result)
-            val ready = _card.value as? Card.Ready
-            pairMessage(result, device.name, cardReady = ready != null)?.let { _pairing.value = Pairing.Said(it) }
-            if (result is PairResult.Allowed) {
-                if (result.always) _branchOpen.value = false // the new portal shows the send
-                if (ready != null) send(ready, device.id, device, result.secret, once = !result.always)
-            }
-            onDone(result)
         }
+    }
+
+    /** Main thread: the attempt with [device] ended with [result]; [stored] is false if `Always trust` could not be saved. */
+    private fun finishPairing(device: NearbyDevice, result: PairResult, stored: Boolean, onDone: (PairResult) -> Unit) {
+        if (_pairing.value == Pairing.Waiting(device)) _pairing.value = Pairing.Idle
+        val ready = _card.value as? Card.Ready
+        when {
+            !stagePresent -> Unit // left meanwhile: a "just this once" secret is dropped, nothing is sent
+            !stored -> _pairing.value = Pairing.Said("Couldn't save ${displayName(device.name)}")
+            else -> {
+                pairMessage(result, device.name, cardReady = ready != null)?.let { _pairing.value = Pairing.Said(it) }
+                if (result is PairResult.Allowed) {
+                    if (result.always) _branchOpen.value = false // the new portal shows the send
+                    if (ready != null) send(ready, device.id, device, result.secret, once = !result.always)
+                }
+            }
+        }
+        onDone(result)
     }
 
     private suspend fun pairOrUnreachable(device: NearbyDevice): PairResult =
@@ -149,19 +177,22 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
             PairResult.Unreachable
         }
 
-    /** Stops a pairing attempt that is waiting for an answer. */
-    fun cancelPairing() {
-        pairJob?.cancel()
-    }
-
-    /** Stores an `Always trust` answer; a failure is logged and the card is still sent this once. */
-    private suspend fun storeTrusted(allowed: PairResult.Allowed) {
-        try {
-            withContext(Dispatchers.IO) { deps.trust(allowed.peer.id, allowed.peer.name, allowed.secret) }
-        } catch (e: Exception) {
-            Log.w(TAG, "cannot store a trusted phone: ${e.javaClass.simpleName}")
+    /**
+     * Stores an `Always trust` answer, whole or not at all: it cannot be cancelled half-way. False
+     * if storing failed.
+     */
+    private suspend fun storeTrusted(allowed: PairResult.Allowed): Boolean =
+        withContext(NonCancellable + Dispatchers.IO) {
+            try {
+                deps.trust(allowed.peer.id, allowed.peer.name, allowed.secret)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "cannot store a trusted phone: ${e.javaClass.simpleName}")
+                false
+            }
         }
-    }
 
     /** Replaces the card; ignored once a send has started. Releases what the old card held. */
     fun setCard(card: Card) {
@@ -318,6 +349,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
 
     /** The Stage is gone for good: a card that was never sent lets go of what it holds. */
     override fun onCleared() {
+        stagePresent = false // a pairing attempt still running stores an `Always trust` answer, nothing more
         if (_phase.value == SendPhase.Idle) release(_card.value)
     }
 

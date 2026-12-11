@@ -144,7 +144,8 @@ fun StageScreen(
     ) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
             if (branchOpen) {
-                BackHandler { vm.showBranch(false) }
+                // While an attempt waits the branch view stays; Back then leaves the Stage.
+                BackHandler(enabled = !waiting) { vm.showBranch(false) }
                 BranchView(strangers, pairing, phase, onTapEnd = { confirmId = it.id }, onClose = { vm.showBranch(false) })
             } else {
                 PortalRow(
@@ -185,6 +186,10 @@ fun StageScreen(
         if (showShelf) ShelfPlaceholder { onShowShelf(false) }
     }
 
+    // A phone that left the list takes its question with it: it must not come back by itself later.
+    LaunchedEffect(strangers, confirmId) {
+        if (confirmId != null && strangers.none { it.id == confirmId }) confirmId = null
+    }
     val confirming = confirmId?.let { id -> strangers.firstOrNull { it.id == id } }
     if (confirming != null && branchOpen) {
         ShareDialog(confirming, onShare = { confirmId = null; vm.shareWithNew(confirming) }, onCancel = { confirmId = null })
@@ -246,10 +251,10 @@ private fun PortalNode(portal: Portal, failed: Boolean, spots: MutableMap<String
 
 /** `New device`: opens the branch view from the portal row, and closes it again ([lit]) from there. */
 @Composable
-internal fun NewDeviceNode(lit: Boolean, onClick: () -> Unit) {
+internal fun NewDeviceNode(lit: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
     val color = if (lit) Holo.Cyan else Holo.Dim
     Column(
-        Modifier.width(84.dp).clickable(role = Role.Button, onClick = onClick),
+        Modifier.width(84.dp).clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         PortalRing(null, dim = !lit) { Text("+", color = color) }

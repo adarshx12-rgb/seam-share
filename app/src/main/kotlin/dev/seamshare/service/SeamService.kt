@@ -19,6 +19,8 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import dev.seamshare.R
+import dev.seamshare.core.PairDecision
+import dev.seamshare.core.PairPrompter
 import dev.seamshare.core.PeerInfo
 import dev.seamshare.core.SeamServer
 import dev.seamshare.inbox.ArrivalNotifier
@@ -60,8 +62,29 @@ class SeamService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
 
-    /** Asks the user about pairing requests; used by the server on its own threads. */
-    private val prompter by lazy { PairPromptOverlay(applicationContext) }
+    /**
+     * Asks the user about pairing requests; used by the server on its own threads. Created on first
+     * use; after [onDestroy] every request gets no answer, without a prompt.
+     */
+    private val prompter = object : PairPrompter {
+        private var created: PairPromptOverlay? = null
+        private var destroyed = false
+
+        override suspend fun ask(from: PeerInfo): PairDecision? = take()?.ask(from)
+
+        @Synchronized
+        private fun take(): PairPromptOverlay? =
+            if (destroyed) null else created ?: PairPromptOverlay(applicationContext).also { created = it }
+
+        /** Closes the prompter if there is one; one taken just before is closed too, so its ask returns null. */
+        fun close() {
+            val p = synchronized(this) {
+                destroyed = true
+                created
+            }
+            p?.close()
+        }
+    }
 
     /** The floating orb; touched only on the main thread. */
     private var orb: OrbController? = null

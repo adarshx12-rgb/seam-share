@@ -90,6 +90,7 @@ class StageActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         applicationContext.graph.stageShown.value = true
+        vm.setStagePresent(true)
     }
 
     override fun onStop() {
@@ -98,7 +99,8 @@ class StageActivity : ComponentActivity() {
         // on it cannot pull the Stage over the picker.
         if (!isChangingConfigurations && !pickerOpen) {
             applicationContext.graph.stageShown.value = false
-            vm.cancelPairing() // leaving the Stage stops a pairing attempt; the other phone's prompt times out
+            // A pairing attempt runs on to its answer (so both phones agree), but sends nothing now.
+            vm.setStagePresent(false)
         }
     }
 

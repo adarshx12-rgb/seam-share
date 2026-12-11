@@ -2,8 +2,8 @@ package dev.seamshare.stage
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -18,10 +18,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -63,11 +64,13 @@ internal fun BranchView(
 ) {
     val waitingOn = (pairing as? Pairing.Waiting)?.device?.id
     val enabled = waitingOn == null && phase == SendPhase.Idle
-    // Taps between the ends are not scrim taps: they must not close the Stage.
-    Column(Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, indication = null) {}) {
+    // Taps between the ends are not scrim taps: they must not close the Stage. Swallowed without
+    // making the fan a (nameless) button for accessibility services.
+    Column(Modifier.fillMaxWidth().pointerInput(Unit) { detectTapGestures { } }) {
         Row(Modifier.fillMaxWidth()) {
             Spacer(Modifier.weight(1f))
-            NewDeviceNode(lit = true, onClick = onClose)
+            // While an attempt waits, the view stays open until its answer.
+            NewDeviceNode(lit = true, enabled = waitingOn == null, onClick = onClose)
         }
         if (strangers.isEmpty()) {
             Box(Modifier.fillMaxWidth().heightIn(min = 96.dp), contentAlignment = Alignment.Center) {
@@ -97,7 +100,7 @@ private fun Fan(
         val fan = branchFan(strangers.size, maxWidth.value, MIN_SLOT_DP)
         val slot = (fan.contentWidthDp / strangers.size).dp
         val scroll = rememberScrollState()
-        Canvas(Modifier.matchParentSize()) {
+        Canvas(Modifier.matchParentSize().clipToBounds()) {
             // From the node (the 84 dp column at the right end of the row above) down to each end.
             val origin = Offset(size.width - 42.dp.toPx(), 0f)
             val endY = END_Y_DP.dp.toPx() - END_RING_DP.dp.toPx() / 2
