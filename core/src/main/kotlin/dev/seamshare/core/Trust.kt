@@ -115,10 +115,10 @@ class OnceGrants(private val clock: Clock) {
     private fun isExpired(g: Grant): Boolean = clock.nowMs() - g.at > TTL_MS
 
     companion object {
-        const val TTL_MS = 120_000L
+        const val TTL_MS = ONCE_GRANT_TTL_MS
 
         /** Items one grant covers: it can be renewed at most `MAX_ITEMS - 1` times. */
-        const val MAX_ITEMS = 100
+        const val MAX_ITEMS = ONCE_GRANT_MAX_ITEMS
     }
 }
 
@@ -148,6 +148,6 @@ class PromptLimiter(private val clock: Clock) {
     }
 
     companion object {
-        const val WINDOW_MS = 60_000L
+        const val WINDOW_MS = PAIR_PROMPT_WINDOW_MS
     }
 }

@@ -5,6 +5,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.cancel
 import io.ktor.utils.io.discard
@@ -18,27 +19,6 @@ import java.io.IOException
 import java.io.OutputStream
 import java.util.Base64
 import java.util.IdentityHashMap
-
-/** Header names of `POST /send`. */
-internal object SeamHeaders {
-    const val ID = "X-Seam-Id"
-    const val TS = "X-Seam-Ts"
-    const val NONCE = "X-Seam-Nonce"
-    const val META = "X-Seam-Meta"
-    const val SIG = "X-Seam-Sig"
-}
-
-/** Longest `X-Seam-Meta` value accepted, in chars. */
-internal const val MAX_META_HEADER = 4 * 1024
-
-/** Longest `X-Seam-Id` or `X-Seam-Nonce` value accepted, in chars. */
-internal const val MAX_HEADER_TOKEN = 64
-
-/** Largest accepted difference between the sender's timestamp and this phone's clock. */
-internal const val MAX_CLOCK_SKEW_MS = 300_000L
-
-/** How long the receiver waits for more body bytes before giving up on a silent sender. */
-internal const val RECEIVE_IDLE_TIMEOUT_MS = 30_000L
 
 /** Buffer used to stream files, both when sending and receiving. */
 internal const val TRANSFER_CHUNK_BYTES = 64 * 1024
@@ -105,7 +85,7 @@ internal class NonceMemory(private val clock: Clock) {
     }
 
     companion object {
-        const val WINDOW_MS = 600_000L
+        const val WINDOW_MS = NONCE_WINDOW_MS
     }
 }
 
@@ -188,13 +168,6 @@ internal class SendRoute(
 ) {
     private val nonces = NonceMemory(clock)
 
-    private companion object {
-        /** After a refusal, at most this much of the rest of the body is discarded, ... */
-        const val LINGER_BYTES = 16L * 1024 * 1024
-        /** ... for at most this long (normally the binding limit), before the connection is dropped. */
-        const val LINGER_MS = 1_000L
-    }
-
     suspend fun handle(call: ApplicationCall) {
         val body = call.receiveChannel() // only a handle: nothing is read until receive()
         val status = try {
@@ -206,25 +179,13 @@ internal class SendRoute(
             HttpStatusCode.InternalServerError
         }
         if (status == HttpStatusCode.OK) return call.respond(status)
-
-        // A refusal may leave body bytes unread. The engine would drain them all (a multi-GB
-        // upload from anyone); instead answer, discard a little so the sender can read the answer
-        // before the connection resets, then drop the connection.
-        call.response.headers.append(HttpHeaders.Connection, "close")
-        try {
-            call.respond(status)
-            withTimeoutOrNull(LINGER_MS) { body.discard(LINGER_BYTES) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // The sender is gone already.
-        } finally {
-            body.cancel()
-        }
+        val why = if (status == HttpStatusCode.UpgradeRequired) unsupportedVersionText(call.request.headers[SeamHeaders.VERSION]) else null
+        refuseAndClose(call, body, status, why)
     }
 
     private suspend fun process(call: ApplicationCall, body: ByteReadChannel): HttpStatusCode {
         // Everything up to receive() is decided from headers alone; the body is not touched.
+        versionStatus(call.request.headers[SeamHeaders.VERSION])?.let { return it }
         val req = parseSendHeaders { call.request.headers[it] } ?: return HttpStatusCode.BadRequest
         val known = trust.get(req.id)
         if (known?.status == PeerStatus.BLOCKED) return HttpStatusCode.Forbidden
@@ -285,11 +246,14 @@ internal class SendRoute(
         if (meta.kind.isText) receiveText(call, body, from, meta) else receiveFile(body, from, meta)
 
     private suspend fun receiveText(call: ApplicationCall, body: ByteReadChannel, from: PeerInfo, meta: ItemMeta): HttpStatusCode {
+        // The limit is on the text, as the sender measures it ([classifyClipboardText]); its JSON
+        // may be up to six times bigger (escapes), so the body has a bound of its own.
         val declared = call.request.headers[HttpHeaders.ContentLength]?.toLongOrNull()
-        if (declared != null && declared > MAX_TEXT_BYTES) return HttpStatusCode.PayloadTooLarge
-        val bytes = readAtMost(body, MAX_TEXT_BYTES + 1) ?: return HttpStatusCode.BadRequest
-        if (bytes.size > MAX_TEXT_BYTES) return HttpStatusCode.PayloadTooLarge
+        if (declared != null && declared > MAX_TEXT_BODY_BYTES) return HttpStatusCode.PayloadTooLarge
+        val bytes = readAtMost(body, MAX_TEXT_BODY_BYTES + 1) ?: return HttpStatusCode.BadRequest
+        if (bytes.size > MAX_TEXT_BODY_BYTES) return HttpStatusCode.PayloadTooLarge
         val text = decodeOrNull(bytes, TextBody.serializer())?.text ?: return HttpStatusCode.BadRequest
+        if (utf8Length(text) > MAX_TEXT_BYTES) return HttpStatusCode.PayloadTooLarge
         return try {
             inbox.text(from, meta, text)
             HttpStatusCode.OK
@@ -393,3 +357,46 @@ internal class SendRoute(
         }
     }
 }
+
+/** After a refusal, at most this much of the rest of the body is discarded, ... */
+private const val LINGER_BYTES = 16L * 1024 * 1024
+
+/** ... for at most this long (normally the binding limit), before the connection is dropped. */
+private const val LINGER_MS = 1_000L
+
+/**
+ * Answers [status] and drops the connection. A refusal may leave body bytes unread, and the
+ * engine would drain them all (a multi-GB upload from anyone); instead this answers, discards a
+ * little so the sender can read the answer before the connection resets, then closes it.
+ */
+internal suspend fun refuseAndClose(call: ApplicationCall, body: ByteReadChannel, status: HttpStatusCode, text: String? = null) {
+    call.response.headers.append(HttpHeaders.Connection, "close")
+    try {
+        if (text != null) call.respondText(text, status = status) else call.respond(status)
+        withTimeoutOrNull(LINGER_MS) { body.discard(LINGER_BYTES) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        // The sender is gone already.
+    } finally {
+        body.cancel()
+    }
+}
+
+/**
+ * The status for a request whose `X-Seam-V` header is [header]: null to go on (absent means 1;
+ * 1 is this version), 426 for a higher major version, 400 for anything that is not a version.
+ */
+internal fun versionStatus(header: String?): HttpStatusCode? {
+    if (header == null) return null
+    val v = header.trim().toIntOrNull() ?: return HttpStatusCode.BadRequest
+    return when {
+        v < 1 -> HttpStatusCode.BadRequest
+        v > PROTOCOL_VERSION -> HttpStatusCode.UpgradeRequired
+        else -> null
+    }
+}
+
+/** The body of a 426 answer. */
+internal fun unsupportedVersionText(header: String?): String =
+    "SeamShare protocol version ${header?.trim()} is not supported; this phone speaks version $PROTOCOL_VERSION"

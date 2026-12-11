@@ -1,6 +1,7 @@
 package dev.seamshare.core
 
 import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
@@ -23,6 +24,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
 import java.security.KeyPairGenerator
 import java.security.spec.ECGenParameterSpec
@@ -70,14 +72,21 @@ class PairingTest {
         runBlocking { client(info).pair(target) }
 
     /** POSTs [body] to /pair with a plain JDK connection and returns the status code. */
-    private fun rawPost(target: Endpoint, body: String): Int {
+    private fun rawPost(target: Endpoint, body: String, headers: Map<String, String> = emptyMap()): Int =
+        rawPostWithBody(target, body, headers).first
+
+    /** As [rawPost], with the response body (empty when there is none). */
+    private fun rawPostWithBody(target: Endpoint, body: String, headers: Map<String, String> = emptyMap()): Pair<Int, String> {
         val conn = URI("http://${target.host}:${target.port}/pair").toURL().openConnection() as HttpURLConnection
         try {
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
+            headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            return conn.responseCode
+            val code = conn.responseCode
+            val text = (if (code >= 400) conn.errorStream else conn.inputStream)?.use { it.readBytes().decodeToString() }.orEmpty()
+            return code to text
         } finally {
             conn.disconnect()
         }
@@ -185,7 +194,7 @@ class PairingTest {
 
         // Rate-limited like any device: a second claim within the window is refused unprompted.
         prompter.answer = PairDecision.ALWAYS
-        assertSame(PairResult.Refused, pair(target))
+        assertSame(PairResult.Busy, pair(target))
         assertEquals(1, prompter.askCount)
         assertTrustedEntryUnchanged()
     }
@@ -256,7 +265,7 @@ class PairingTest {
         val target = startServer()
 
         assertSame(PairResult.NoAnswer, pair(target))
-        assertSame(PairResult.Refused, pair(target))
+        assertSame(PairResult.Busy, pair(target)) // 429: told apart from a refusal
         assertEquals(1, prompter.askCount)
         assertNull(trust.get(clientInfo.id))
         assertNull(once.peek(clientInfo.id))
@@ -340,13 +349,110 @@ class PairingTest {
     }
 
     @Test
-    fun bodyOver8KiBIs400() {
+    fun bodyOver8KiBIs413() {
         val target = startServer()
         val json = requestJson("a", "A")
         val padded = json + " ".repeat(8 * 1024 + 1 - json.length)
 
-        assertEquals(400, rawPost(target, padded))
+        assertEquals(413, rawPost(target, padded))
+        assertEquals(413, rawChunkedPost(target, padded.toByteArray()))
         assertEquals(0, prompter.askCount)
+        // At the limit it is read and asked about.
+        assertEquals(200, rawPost(target, json + " ".repeat(8 * 1024 - json.length)))
+    }
+
+    /** POSTs [body] to /pair chunked (no Content-Length) over a plain socket; returns the status. */
+    private fun rawChunkedPost(target: Endpoint, body: ByteArray, complete: Boolean = true, timeoutMs: Int = 5_000): Int =
+        Socket(target.host, target.port).use { s ->
+            s.soTimeout = timeoutMs
+            val out = s.getOutputStream()
+            out.write("POST /pair HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".toByteArray())
+            out.write("${body.size.toString(16)}\r\n".toByteArray() + body + "\r\n".toByteArray())
+            if (complete) out.write("0\r\n\r\n".toByteArray())
+            out.flush()
+            val status = s.getInputStream().bufferedReader(Charsets.ISO_8859_1).readLine()
+            status.split(' ')[1].toInt()
+        }
+
+    @Test
+    fun aBodyThatNeverEndsIs400AfterTheTimeout() {
+        val server = SeamServer(serverInfo, trust, once, limiter, prompter, RecordingInbox(dir), { visible }, clock)
+        server.pairBodyTimeoutMs = 300
+        servers += server
+        val target = Endpoint("127.0.0.1", server.start("127.0.0.1"))
+
+        val started = System.nanoTime()
+        assertEquals(400, rawChunkedPost(target, "{\"id\":".toByteArray(), complete = false))
+        assertTrue(System.nanoTime() - started < 5_000_000_000L)
+        assertEquals(0, prompter.askCount)
+    }
+
+    @Test
+    fun noKeyPairIsMadeForARequestTheCheapChecksRefuse() {
+        val made = AtomicInteger()
+        val server = SeamServer(serverInfo, trust, once, limiter, prompter, RecordingInbox(dir), { visible }, clock)
+        server.newKeyAgreement = { made.incrementAndGet(); KeyAgreement() }
+        servers += server
+        val target = Endpoint("127.0.0.1", server.start("127.0.0.1"))
+
+        assertEquals(400, rawPost(target, requestJson("", "A"))) // field validity
+        assertEquals(400, rawPost(target, requestJson("k", "K", pub = "AAAA"))) // the peer's key
+        trust.block("blocked-id", "B")
+        assertEquals(403, rawPost(target, requestJson("blocked-id", "B"))) // blocked
+        visible = false
+        assertEquals(403, rawPost(target, requestJson("h", "H"))) // hidden
+        visible = true
+        prompter.answer = null
+        assertEquals(408, rawPost(target, requestJson("p", "P"))) // asked: one key pair
+        assertEquals(429, rawPost(target, requestJson("p", "P"))) // the prompt limiter
+        assertEquals(1, made.get())
+        assertEquals(1, prompter.askCount)
+    }
+
+    @Test
+    fun aBlockedIdIsRefusedBeforeItsKeyIsLookedAt() {
+        trust.block(clientInfo.id, "B")
+        val target = startServer()
+
+        assertEquals(403, rawPost(target, requestJson(clientInfo.id, "B", pub = "not base64!")))
+    }
+
+    // ---- the protocol version header ----
+
+    @Test
+    fun aHigherProtocolVersionIs426WithAClearBody() {
+        val target = startServer()
+
+        val (status, body) = rawPostWithBody(target, requestJson("a", "A"), mapOf("X-Seam-V" to "2"))
+        assertEquals(426, status)
+        assertTrue("version 2 is not supported" in body, body)
+        assertTrue("version 1" in body, body)
+        assertEquals(0, prompter.askCount)
+    }
+
+    @Test
+    fun versionOneOrNoVersionIsAnswered() {
+        prompter.answer = PairDecision.ONCE
+        val target = startServer()
+
+        assertEquals(200, rawPost(target, requestJson("a", "A"), mapOf("X-Seam-V" to "1")))
+        assertEquals(200, rawPost(target, requestJson("b", "B"))) // absent means 1
+        assertEquals(400, rawPost(target, requestJson("c", "C"), mapOf("X-Seam-V" to "one")))
+        assertEquals(400, rawPost(target, requestJson("d", "D"), mapOf("X-Seam-V" to "0")))
+        assertEquals(2, prompter.askCount)
+    }
+
+    @Test
+    fun theClientSaysItsVersion() {
+        val target = fakeServer("{")
+        pair(target)
+        assertEquals("1", lastRequestVersion)
+    }
+
+    @Test
+    fun a429IsBusyNotRefused() {
+        assertSame(PairResult.Busy, pair(fakeServer("", status = HttpStatusCode.TooManyRequests)))
+        assertSame(PairResult.Refused, pair(fakeServer("", status = HttpStatusCode.Forbidden)))
     }
 
     @Test
@@ -372,15 +478,17 @@ class PairingTest {
     }
 
     @Volatile private var lastRequestPub: String? = null
+    @Volatile private var lastRequestVersion: String? = null
 
-    /** A server that answers every /pair with 200 and [body], recording the sender's public key. */
-    private fun fakeServer(body: String): Endpoint {
+    /** A server that answers every /pair with [status] and [body], recording the sender's public key. */
+    private fun fakeServer(body: String, status: HttpStatusCode = HttpStatusCode.OK): Endpoint {
         val server = embeddedServer(CIO, port = 0, host = "127.0.0.1") {
             routing {
                 post("/pair") {
                     val text = call.receiveText()
                     lastRequestPub = Json.decodeFromString(PairRequest.serializer(), text).pub
-                    call.respondText(body, ContentType.Application.Json)
+                    lastRequestVersion = call.request.headers["X-Seam-V"]
+                    call.respondText(body, ContentType.Application.Json, status)
                 }
             }
         }

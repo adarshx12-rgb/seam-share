@@ -1,8 +1,5 @@
 package dev.seamshare.core
 
-/** Largest clipboard text, in UTF-8 bytes, sent as text; anything larger is sent as a file. */
-const val MAX_TEXT_BYTES = 1_048_576
-
 private const val MAX_FILE_NAME_CHARS = 120
 
 /** Well under the 255-byte NAME_MAX of ext4/f2fs, leaving room for a collision suffix. */
@@ -121,8 +118,8 @@ private fun longestPrefix(s: String, maxChars: Int, maxBytes: Long): String {
     return s.substring(0, i)
 }
 
-/** UTF-8 length of [s] without encoding it. */
-private fun utf8Length(s: String): Long {
+/** UTF-8 length of [s] without encoding it (a lone surrogate counts as 3 bytes). */
+internal fun utf8Length(s: String): Long {
     var bytes = 0L
     var i = 0
     while (i < s.length) {

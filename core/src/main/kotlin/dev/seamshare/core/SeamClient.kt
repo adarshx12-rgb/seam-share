@@ -33,7 +33,9 @@ import java.util.Base64
 
 sealed interface PairResult {
     data class Allowed(val peer: PeerInfo, val secret: ByteArray, val always: Boolean) : PairResult
-    object Blocked : PairResult; object Refused : PairResult      // Refused covers 403/429
+    object Blocked : PairResult; object Refused : PairResult      // Refused covers 403 and other refusals
+    /** 429: the other phone is asking about another device, or was asked about this one within the last minute. */
+    object Busy : PairResult
     object NoAnswer : PairResult; object Unreachable : PairResult
 }
 
@@ -85,8 +87,9 @@ class SeamClient(private val self: PeerInfo, private val clock: Clock) {
         val request = WireJson.encodeToString(PairRequest.serializer(), PairRequest(self.id, self.name, keys.publicKeyB64))
         return try {
             http.preparePost {
-                seamUrl(target, "pair")
+                seamUrl(target, Routes.PAIR)
                 timeout { requestTimeoutMillis = PAIR_RESPONSE_TIMEOUT_MS }
+                header(SeamHeaders.VERSION, PROTOCOL_VERSION.toString())
                 contentType(ContentType.Application.Json)
                 setBody(request)
             }.execute { response -> // streams the reply: at most MAX_PAIR_BODY + 1 bytes are read
@@ -96,6 +99,7 @@ class SeamClient(private val self: PeerInfo, private val clock: Clock) {
                         pairResultOf(body, keys::secretWithOrNull)
                     }
                     HttpStatusCode.RequestTimeout -> PairResult.NoAnswer
+                    HttpStatusCode.TooManyRequests -> PairResult.Busy
                     else -> PairResult.Refused
                 }
             }
@@ -134,12 +138,13 @@ class SeamClient(private val self: PeerInfo, private val clock: Clock) {
                 is ItemBody.Stream -> Upload(ContentType.Application.OctetStream, meta.size, body.open, onProgress)
             }
             http.preparePost {
-                seamUrl(target, "send")
+                seamUrl(target, Routes.SEND)
                 timeout {
                     connectTimeoutMillis = CONNECT_TIMEOUT_MS
                     requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS // big files take long
                     socketTimeoutMillis = SEND_IDLE_TIMEOUT_MS
                 }
+                header(SeamHeaders.VERSION, PROTOCOL_VERSION.toString())
                 header(SeamHeaders.ID, self.id)
                 header(SeamHeaders.TS, ts.toString())
                 header(SeamHeaders.NONCE, nonce)
@@ -168,7 +173,7 @@ class SeamClient(private val self: PeerInfo, private val clock: Clock) {
             protocol = URLProtocol.HTTP
             host = target.host
             port = target.port
-            path(route)
+            path(route.removePrefix("/"))
         }
     }
 

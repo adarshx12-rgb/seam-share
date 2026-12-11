@@ -948,27 +948,40 @@ class SendTest {
     fun oversizedTextIs413AndNeverReachesInbox() {
         trustClient()
         val target = startServer()
-        val big = textJson("a".repeat(MAX_TEXT_BYTES))
+        val big = textJson("a".repeat(MAX_TEXT_BYTES + 1)) // one byte of text too many
         val meta = textMeta("a")
 
         assertEquals(413, rawSend(target, signedHeaders(meta), big, "application/json"))
         assertEquals(413, rawSend(target, signedHeaders(meta), big, "application/json", contentLength = null))
+        // A body over its own bound is refused before it is decoded, declared or not.
+        val huge = ByteArray(MAX_TEXT_BODY_BYTES + 1) { ' '.code.toByte() }
+        assertEquals(413, rawSend(target, signedHeaders(meta), huge, "application/json"))
+        assertEquals(413, rawSend(target, signedHeaders(meta), huge, "application/json", contentLength = null))
+        assertConnectionClosed()
 
         assertEquals(0, inbox.callCount)
     }
 
     @Test
-    fun textBodyAtTheLimitArrives() {
+    fun aTextAtTheSendersLimitArrivesWhateverItsJsonCosts() {
         trustClient()
         val target = startServer()
-        val overhead = textJson("").size
-        val text = "a".repeat(MAX_TEXT_BYTES - overhead)
-        val body = textJson(text)
-        assertEquals(MAX_TEXT_BYTES, body.size)
+        // Exactly MAX_TEXT_BYTES of UTF-8, as the sender measures it, made of characters JSON
+        // escapes: the body is far bigger than the text.
+        val unit = "\"\n\u0001é" // 1 + 1 + 1 + 2 bytes of text
+        val text = unit.repeat(MAX_TEXT_BYTES / 5) + "a".repeat(MAX_TEXT_BYTES % 5)
+        assertEquals(MAX_TEXT_BYTES.toLong(), text.toByteArray(Charsets.UTF_8).size.toLong())
+        assertTrue(classifyClipboardText(text) is ClipClass.Text) // the sender sends it as text
+        assertTrue(textJson(text).size > MAX_TEXT_BYTES)
 
-        assertEquals(200, rawSend(target, signedHeaders(textMeta("a")), body, "application/json", contentLength = null))
-
+        assertEquals(SendResult.OK, sendText(target, text))
         assertEquals(listOf(text), inbox.texts)
+
+        // One byte more is a file to the sender, and 413 to a receiver that gets it as text.
+        val over = text + "a"
+        assertTrue(classifyClipboardText(over) is ClipClass.AsFile)
+        assertEquals(413, rawSend(target, signedHeaders(textMeta("a")), textJson(over), "application/json"))
+        assertEquals(1, inbox.texts.size)
     }
 
     @Test
@@ -982,6 +995,27 @@ class SendTest {
         assertEquals(400, rawSend(target, signedHeaders(meta), byteArrayOf('"'.code.toByte(), 0xC3.toByte()), "application/json"))
 
         assertEquals(0, inbox.callCount)
+    }
+
+    // ---- the protocol version header ----------------------------------------------------------
+
+    @Test
+    fun aHigherProtocolVersionIs426AndNothingArrives() {
+        trustClient()
+        val target = startServer()
+        val headers = signedHeaders(textMeta("hi")).apply { put("X-Seam-V", "2") }
+
+        assertEquals(426, rawSend(target, headers, textJson("hi"), "application/json"))
+        assertConnectionClosed()
+        assertEquals(400, rawSend(target, signedHeaders(textMeta("hi")).apply { put("X-Seam-V", "x") }, textJson("hi"), "application/json"))
+        assertEquals(0, inbox.callCount)
+        assertEquals(200, rawSend(target, signedHeaders(textMeta("hi")).apply { put("X-Seam-V", "1") }, textJson("hi"), "application/json"))
+    }
+
+    @Test
+    fun theClientSendsItsVersion() {
+        sendText(fakeServer(200), "x")
+        assertEquals("1", captured!!.first.entries.single { it.key.equals("X-Seam-V", ignoreCase = true) }.value)
     }
 
     // ---- inbox failures ----------------------------------------------------------------------

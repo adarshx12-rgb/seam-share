@@ -1,6 +1,7 @@
 package dev.seamshare.core
 
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.cio.CIO
@@ -11,19 +12,17 @@ import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readBuffer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.json.Json
 import java.nio.charset.CharacterCodingException
 import java.security.GeneralSecurityException
-
-/** Largest `/pair` request body accepted, in bytes. */
-internal const val MAX_PAIR_BODY = 8 * 1024
-
-/** Longest device id or name accepted on the wire, in chars. */
-internal const val MAX_PEER_FIELD = 64
+import java.security.PublicKey
 
 /** The phone's HTTP endpoint for other phones: `POST /pair` and `POST /send`. */
 class SeamServer(private val self: PeerInfo, private val trust: TrustStore, private val once: OnceGrants,
@@ -38,6 +37,12 @@ class SeamServer(private val self: PeerInfo, private val trust: TrustStore, priv
     /** How long `/send` waits for the next body bytes before giving up on a silent sender. */
     @Volatile internal var receiveIdleTimeoutMs: Long = RECEIVE_IDLE_TIMEOUT_MS
 
+    /** How long `/pair` waits for its whole request body. */
+    @Volatile internal var pairBodyTimeoutMs: Long = PAIR_BODY_TIMEOUT_MS
+
+    /** Makes this side's key pair for an answered request; counted in tests. */
+    @Volatile internal var newKeyAgreement: () -> KeyAgreement = ::KeyAgreement
+
     private val sendRoute = SendRoute(trust, once, onceNames, inbox, clock) { receiveIdleTimeoutMs }
 
     /** Binds an ephemeral port on [host] and returns it. Throws if already started. */
@@ -46,8 +51,8 @@ class SeamServer(private val self: PeerInfo, private val trust: TrustStore, priv
         check(server == null) { "SeamServer already started" }
         val s = embeddedServer(CIO, port = 0, host = host) {
             routing {
-                post("/pair") { handlePair(call) }
-                post("/send") { sendRoute.handle(call) }
+                post(Routes.PAIR) { handlePair(call) }
+                post(Routes.SEND) { sendRoute.handle(call) }
             }
         }
         s.start(wait = false)
@@ -67,18 +72,43 @@ class SeamServer(private val self: PeerInfo, private val trust: TrustStore, priv
         server = null
     }
 
+    /**
+     * `POST /pair`. The body is read within [pairBodyTimeoutMs] and at most [MAX_PAIR_BODY] of it
+     * (more is refused, the connection dropped); every cheap check (version, fields, blocked,
+     * hidden, the peer's key, the prompt limiter) runs before this side makes a key pair.
+     */
     private suspend fun handlePair(call: ApplicationCall) {
-        val body = call.receiveChannel().readBuffer(MAX_PAIR_BODY + 1L).readByteArray()
-        val req = parsePairRequest(body)
-        val keys = KeyAgreement()
-        val secret = req?.let { keys.secretWithOrNull(it.pub) }
-        if (req == null || secret == null) return call.respond(HttpStatusCode.BadRequest)
+        val channel = call.receiveChannel()
+        val version = call.request.headers[SeamHeaders.VERSION]
+        versionStatus(version)?.let { status ->
+            val why = if (status == HttpStatusCode.UpgradeRequired) unsupportedVersionText(version) else null
+            return refuseAndClose(call, channel, status, why)
+        }
+        val declared = call.request.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+        if (declared != null && declared > MAX_PAIR_BODY) return refuseAndClose(call, channel, HttpStatusCode.PayloadTooLarge)
+        val body = readPairBody(channel) ?: return refuseAndClose(call, channel, HttpStatusCode.BadRequest)
+        if (body.size > MAX_PAIR_BODY) return refuseAndClose(call, channel, HttpStatusCode.PayloadTooLarge)
+        val req = parsePairRequest(body) ?: return call.respond(HttpStatusCode.BadRequest)
 
         // Ids are public, so a request claiming a TRUSTED id proves nothing: it is prompted and
         // rate-limited like any other, and the stored entry changes only on the user's answer.
         if (trust.get(req.id)?.status == PeerStatus.BLOCKED) return call.respond(HttpStatusCode.Forbidden)
         if (!visibleToNew()) return call.respond(HttpStatusCode.Forbidden)
+        val peerKey = decodePeerPublicKeyOrNull(req.pub) ?: return call.respond(HttpStatusCode.BadRequest)
         if (!limiter.tryAcquire(req.id)) return call.respond(HttpStatusCode.TooManyRequests)
+
+        val keys: KeyAgreement
+        val secret: ByteArray
+        try {
+            keys = newKeyAgreement()
+            secret = keys.secretWith(peerKey)
+        } catch (e: CancellationException) {
+            limiter.release()
+            throw e
+        } catch (_: Exception) { // the key decoded but the agreement still failed
+            limiter.release()
+            return call.respond(HttpStatusCode.BadRequest)
+        }
 
         val decision = try {
             prompter.ask(PeerInfo(req.id, req.name))
@@ -113,6 +143,16 @@ class SeamServer(private val self: PeerInfo, private val trust: TrustStore, priv
             ContentType.Application.Json,
         )
 
+    /** The whole body, at most [MAX_PAIR_BODY] + 1 bytes of it; null if it does not come in time. */
+    private suspend fun readPairBody(channel: ByteReadChannel): ByteArray? =
+        try {
+            withTimeoutOrNull(pairBodyTimeoutMs) { channel.readBuffer(MAX_PAIR_BODY + 1L).readByteArray() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) { // the sender went away
+            null
+        }
+
     private fun parsePairRequest(body: ByteArray): PairRequest? {
         if (body.size > MAX_PAIR_BODY) return null
         val req = decodeOrNull(body, PairRequest.serializer()) ?: return null
@@ -134,8 +174,18 @@ internal fun <T> decodeOrNull(bytes: ByteArray, serializer: DeserializationStrat
     }
 
 /** A device id or name: 1..[MAX_PEER_FIELD] chars, not blank, no line breaks. */
-internal fun isValidPeerField(s: String): Boolean =
+fun isValidPeerField(s: String): Boolean =
     s.isNotBlank() && s.length <= MAX_PEER_FIELD && '\n' !in s && '\r' !in s
+
+/** [decodePeerPublicKey], or null when the key is malformed or not a P-256 key. */
+internal fun decodePeerPublicKeyOrNull(b64: String): PublicKey? =
+    try {
+        decodePeerPublicKey(b64)
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: GeneralSecurityException) {
+        null
+    }
 
 /** [KeyAgreement.secretWith], or null when the peer's key is malformed or not a P-256 key. */
 internal fun KeyAgreement.secretWithOrNull(peerPublicKeyB64: String): ByteArray? =
