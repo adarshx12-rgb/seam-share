@@ -11,7 +11,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.os.Build
@@ -25,7 +24,6 @@ import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
@@ -40,6 +38,7 @@ import dev.seamshare.core.TrustStore
 import dev.seamshare.inbox.phoneIsAway
 import dev.seamshare.service.graph
 import dev.seamshare.ui.Holo
+import dev.seamshare.ui.holoCardBackground
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -48,8 +47,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.CoroutineContext
-import kotlin.math.abs
-import kotlin.math.min
 
 /**
  * Asks this phone's user whether another phone may share with it: `Allow <name> to share with
@@ -294,11 +291,7 @@ class PairPromptOverlay(
         val card = SwipeCard(ctx) { answer(null) }.apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16f), dp(16f), dp(16f), dp(8f))
-            background = GradientDrawable().apply {
-                setColor(Holo.Glass.toArgb())
-                setStroke(dp(1f), cyan)
-                cornerRadius = dp(16f).toFloat()
-            }
+            background = holoCardBackground(ctx.resources.displayMetrics.density)
         }
         fun text(s: String, sp: Float) = TextView(ctx).apply {
             text = s
@@ -331,51 +324,6 @@ class PairPromptOverlay(
         return LinearLayout(ctx).apply {
             setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
             addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        }
-    }
-
-    /** A card that can be swiped sideways off the screen ([onSwiped]); its buttons still take taps. */
-    private class SwipeCard(context: Context, private val onSwiped: () -> Unit) : LinearLayout(context) {
-        private val slop = ViewConfiguration.get(context).scaledTouchSlop
-        private var downX = 0f
-        private var dragging = false
-
-        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = ev.rawX
-                    dragging = false
-                }
-                MotionEvent.ACTION_MOVE -> if (abs(ev.rawX - downX) > slop) dragging = true
-            }
-            return dragging
-        }
-
-        override fun onTouchEvent(ev: MotionEvent): Boolean {
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> downX = ev.rawX
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = ev.rawX - downX
-                    if (abs(dx) > slop) dragging = true
-                    if (dragging) {
-                        translationX = dx
-                        alpha = 1f - min(1f, abs(dx) / width.coerceAtLeast(1))
-                    }
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (dragging && abs(translationX) > width / 3f) onSwiped() else springBack()
-                    dragging = false
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    springBack()
-                    dragging = false
-                }
-            }
-            return true
-        }
-
-        private fun springBack() {
-            animate().translationX(0f).alpha(1f).setDuration(150).start()
         }
     }
 
@@ -465,8 +413,8 @@ class PairPromptOverlay(
             if (tokenMatches(request.token, token)) request.answer.complete(decision)
         }
 
-        /** Main thread: the height of the request card on screen, 0 when none is shown. */
-        internal fun cardHeightOnScreen(): Int = open.get()?.card?.height ?: 0
+        /** Main thread: whether a request card is on screen (arrivals then go to notifications). */
+        internal fun cardOnScreen(): Boolean = open.get()?.card != null
 
         /** No request is open. For tests. */
         internal fun isIdle(): Boolean = open.get() == null

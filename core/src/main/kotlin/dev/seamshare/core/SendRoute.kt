@@ -17,6 +17,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.util.Base64
+import java.util.IdentityHashMap
 
 /** Header names of `POST /send`. */
 internal object SeamHeaders {
@@ -118,6 +119,9 @@ internal class OnceNames(private val clock: Clock) {
 
     private val names = HashMap<String, Entry>()
 
+    /** Entries a send in progress uses ([hold]), with their hold counts: never pruned by age. */
+    private val held = IdentityHashMap<Entry, Int>()
+
     @Synchronized
     fun put(id: String, name: String) {
         prune()
@@ -131,13 +135,28 @@ internal class OnceNames(private val clock: Clock) {
     }
 
     /**
-     * Keeps [entry]'s name for another [OnceGrants.TTL_MS], as its grant was renewed: unless a
-     * newer entry for [id] replaced it (one that merely aged out is put back).
+     * [get], and keeps the entry from aging out until [release]: a send under a once-grant holds
+     * its name for as long as it takes, as the grant's taken entry is kept.
+     */
+    @Synchronized
+    fun hold(id: String): Entry? {
+        prune()
+        return names[id]?.also { held[it] = (held[it] ?: 0) + 1 }
+    }
+
+    @Synchronized
+    fun release(entry: Entry) {
+        val n = held[entry] ?: return
+        if (n <= 1) held.remove(entry) else held[entry] = n - 1
+    }
+
+    /**
+     * Keeps [entry]'s name for another [OnceGrants.TTL_MS], as its grant was renewed; only while
+     * [entry] is still [id]'s entry (not replaced by a newer one, nor dropped).
      */
     @Synchronized
     fun renew(id: String, entry: Entry) {
-        val now = names[id]
-        if (now == null || now === entry) names[id] = Entry(entry.name, clock.nowMs())
+        if (names[id] === entry) names[id] = Entry(entry.name, clock.nowMs())
     }
 
     /** Drops [id]'s entry, but only if it is still [entry]. */
@@ -153,7 +172,7 @@ internal class OnceNames(private val clock: Clock) {
 
     private fun prune() {
         val now = clock.nowMs()
-        names.values.removeIf { now - it.at > OnceGrants.TTL_MS }
+        names.values.removeIf { now - it.at > OnceGrants.TTL_MS && it !in held }
     }
 }
 
@@ -227,28 +246,33 @@ internal class SendRoute(
 
         // Signed with the once secret: the sender is whoever answered that /pair, so it gets the
         // name given there, even if the id also belongs to a trusted device.
-        val onceName = onceNames.get(req.id)
-        val from = PeerInfo(req.id, onceName?.name ?: req.id)
-        // Atomic: of concurrent sends under one grant only one gets past here.
-        val taken = once.take(req.id)
-        if (taken == null || !taken.contentEquals(onceSecret)) {
-            taken?.let { once.restore(req.id, it) } // a newer grant than the one this request used
-            return HttpStatusCode.Unauthorized
-        }
-        var delivered = false
+        // Held, like the taken grant, until this send ends, however long it takes.
+        val onceName = onceNames.hold(req.id)
         try {
-            return receive(call, body, from, req.meta)
-                .also { delivered = it == HttpStatusCode.OK }
-        } finally {
-            if (delivered && req.meta.more && once.renew(req.id, taken)) {
-                // More of the same card follows: the grant lives on for 120 s, under the same name.
-                onceName?.let { onceNames.renew(req.id, it) }
-            } else if (delivered) {
-                once.settle(req.id, taken) // used up: do not keep its secret until it expires
-                onceName?.let { onceNames.drop(req.id, it) }
-            } else {
-                once.restore(req.id, taken) // failed or cancelled: the grant is not used up
+            val from = PeerInfo(req.id, onceName?.name ?: req.id)
+            // Atomic: of concurrent sends under one grant only one gets past here.
+            val taken = once.take(req.id)
+            if (taken == null || !taken.contentEquals(onceSecret)) {
+                taken?.let { once.restore(req.id, it) } // a newer grant than the one this request used
+                return HttpStatusCode.Unauthorized
             }
+            var delivered = false
+            try {
+                return receive(call, body, from, req.meta)
+                    .also { delivered = it == HttpStatusCode.OK }
+            } finally {
+                if (delivered && req.meta.more && once.renew(req.id, taken)) {
+                    // More of the same card follows: the grant lives on for 120 s, under the same name.
+                    onceName?.let { onceNames.renew(req.id, it) }
+                } else if (delivered) {
+                    once.settle(req.id, taken) // used up: do not keep its secret until it expires
+                    onceName?.let { onceNames.drop(req.id, it) }
+                } else {
+                    once.restore(req.id, taken) // failed or cancelled: the grant is not used up
+                }
+            }
+        } finally {
+            onceName?.let(onceNames::release)
         }
     }
 

@@ -29,7 +29,10 @@ class OnceGrants(private val clock: Clock) {
 
     private val grants = HashMap<String, Grant>()
 
-    /** Grants removed by [take] that [restore] may still put back, keyed by id. */
+    /**
+     * Grants removed by [take], keyed by id, until their send ends with [restore], [settle] or
+     * [renew]. Never pruned by age: however long the send takes, its end finds its entry.
+     */
     private val taken = HashMap<String, Grant>()
 
     /** Replaces any earlier grant for [id], including one currently taken. */
@@ -56,7 +59,6 @@ class OnceGrants(private val clock: Clock) {
      */
     @Synchronized
     fun take(id: String): ByteArray? {
-        taken.values.removeIf(::isExpired)
         val g = grants.remove(id) ?: return null
         if (isExpired(g)) return null
         taken[id] = g
@@ -88,7 +90,8 @@ class OnceGrants(private val clock: Clock) {
     /**
      * After an item of a card was received under a grant removed by [take], makes the same grant
      * usable for the card's next item: put back with a fresh [TTL_MS]. True if renewed. A grant
-     * covers at most [MAX_ITEMS] items: the last one settles it instead (false). Like [settle],
+     * covers at most [MAX_ITEMS] items: the last one settles it instead (false). A long item does
+     * not matter: the taken grant's own age is not checked. Like [settle],
      * does nothing (false) if [secret] is not the taken grant's or [id] was granted or consumed
      * since the take; never touches a live grant.
      */

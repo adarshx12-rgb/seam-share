@@ -28,21 +28,20 @@ import android.util.Size
 import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.compose.ui.graphics.toArgb
-import dev.seamshare.core.Kind
 import dev.seamshare.data.ShelfItem
 import dev.seamshare.inbox.openIntentFor
+import dev.seamshare.inbox.phoneIsAway
 import dev.seamshare.stage.StageActivity
 import dev.seamshare.ui.Holo
 import dev.seamshare.ui.holoCardBackground
@@ -53,16 +52,17 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
-import kotlin.math.abs
-import kotlin.math.min
 
 /**
  * Shows what just arrived, while someone is using the phone: at the top of the screen a portal
  * ring opens (about 300 ms) and a card drops out below it (see [arrivalCard] for its content). The
  * window is as tall as its content, never takes focus and passes touches outside it to the app
- * underneath. The card leaves [ARRIVAL_LINGER_MS] after the most recent arrival, at once on a
- * sideways swipe, and when the screen turns off. A new arrival while it shows makes it a stack:
- * the newest item's card with `N items`; a tap on a stack opens the Shelf.
+ * underneath. The card leaves [ARRIVAL_LINGER_MS] (or the user's longer accessibility timeout,
+ * see [lingerMs]) after the most recent arrival, never while being dragged; at once on a sideways
+ * swipe or an accessibility dismiss; and when the screen turns off. A new arrival while it shows
+ * makes it a stack: the newest item's card with `N items`; a tap on a stack opens the Shelf.
+ * While a pairing question is on screen, the phone is away, or the overlay permission is gone,
+ * [show] refuses (see [arrivalRoute]) and the caller notifies.
  *
  * Call [show] and [dismiss] on the main thread. Received content is never logged.
  */
@@ -104,20 +104,36 @@ class ArrivalOverlay(
     private var thumbnailSignal: CancellationSignal? = null
 
     /**
-     * Shows [item], stacking it on a card already shown. False if it cannot be shown (no overlay
-     * permission, the window was refused): the caller notifies instead.
+     * Shows [item], stacking it on a card already shown. False if it must not or cannot be shown
+     * (see [arrivalRoute], checked here on the main thread; or the window was refused): then any
+     * card shown leaves, and the caller notifies instead.
      */
     fun show(item: ShelfItem): Boolean {
+        val route = arrivalRoute(phoneIsAway(app), Settings.canDrawOverlays(app), PairPromptOverlay.cardOnScreen())
+        if (route != ArrivalRoute.OVERLAY) {
+            dismiss() // a card left over (locked meanwhile, permission revoked) would hide later arrivals
+            return false
+        }
         if (root == null && !attach()) return false
         val count = stack.push()
         bind(item, count)
-        linger.restart()
+        linger.delayMs = lingerMs(
+            app.getSystemService(AccessibilityManager::class.java).getRecommendedTimeoutMillis(
+                ARRIVAL_LINGER_MS.toInt(),
+                AccessibilityManager.FLAG_CONTENT_TEXT or AccessibilityManager.FLAG_CONTENT_CONTROLS,
+            ),
+        )
+        if (!dragging) linger.restart() // mid-drag the timer waits; letting go restarts it
         return true
     }
+
+    /** The user is dragging the card: it does not time out under their finger. */
+    private var dragging = false
 
     /** Removes the card and stops its timer, animations and thumbnail load. Idempotent. */
     fun dismiss() {
         linger.cancel()
+        dragging = false
         stopThumbnail()
         opening?.cancel()
         opening = null
@@ -140,10 +156,9 @@ class ArrivalOverlay(
     // --- the window ---
 
     private fun attach(): Boolean {
-        if (!Settings.canDrawOverlays(app)) return false
         val ctx = windowContext
         val portalView = PortalView(ctx)
-        val cardView = SwipeCard(ctx, ::dismiss).apply {
+        val cardView = SwipeCard(ctx, onDragging = ::onDragging, onSwiped = ::dismiss).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
             background = holoCardBackground(ctx.resources.displayMetrics.density)
@@ -168,8 +183,6 @@ class ArrivalOverlay(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 fitInsetsTypes = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() // below the status bar and cutout
             }
-            // A pairing question on screen stays visible: the card goes below it.
-            y = PairPromptOverlay.cardHeightOnScreen()
         }
         try {
             wm.addView(content, lp)
@@ -189,6 +202,12 @@ class ArrivalOverlay(
         watchScreen()
         open(portalView, cardView)
         return true
+    }
+
+    private fun onDragging(now: Boolean) {
+        if (root == null) return // a late touch event on a card already gone
+        dragging = now
+        if (now) linger.cancel() else linger.restart()
     }
 
     /** The screen went off: the card would wait behind the lock screen, so it leaves. */
@@ -246,29 +265,34 @@ class ArrivalOverlay(
         }
         cardView.addView(headerRow)
 
-        when (item.kind) {
-            Kind.TEXT -> cardView.addView(body(model.body, maxLines = MAX_PREVIEW_LINES))
-            Kind.LINK -> {
-                cardView.addView(body(model.body, maxLines = 1).apply { setTypeface(typeface, Typeface.BOLD) })
-                model.detail?.let { cardView.addView(text(it, 13f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }) }
+        // Rendered from the model alone, so what the tests check is what is drawn.
+        val bodyView = when (model.bodyStyle) {
+            ArrivalBody.PREVIEW -> body(model.body, maxLines = MAX_PREVIEW_LINES)
+            // The end of a host says where the link goes: a long one is cut at the START.
+            ArrivalBody.HOST -> body(model.body, maxLines = 1).apply {
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.START
+                setTypeface(typeface, Typeface.BOLD)
             }
-            Kind.IMAGE, Kind.VIDEO -> {
-                val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(8f), 0, 0) }
-                val thumb = ImageView(ctx).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    background = GradientDrawable().apply { setColor(Holo.Dim.toArgb()); cornerRadius = dp(8f).toFloat() }
-                    clipToOutline = true
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                }
-                row.addView(thumb, LinearLayout.LayoutParams(dp(THUMB_DP), dp(THUMB_DP)))
-                row.addView(text(model.body, 15f).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.MIDDLE; setPadding(dp(12f), 0, 0, 0) })
-                cardView.addView(row)
-                loadThumbnail(item, thumb)
+            ArrivalBody.NAME -> body(model.body, maxLines = 2).apply { ellipsize = TextUtils.TruncateAt.MIDDLE }
+        }
+        if (model.thumbnail) {
+            val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(8f), 0, 0) }
+            val thumb = ImageView(ctx).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = GradientDrawable().apply { setColor(Holo.Dim.toArgb()); cornerRadius = dp(8f).toFloat() }
+                clipToOutline = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
-            Kind.FILE -> {
-                cardView.addView(body(model.body, maxLines = 2).apply { ellipsize = TextUtils.TruncateAt.MIDDLE })
-                model.detail?.let { cardView.addView(text(it, 13f).apply { alpha = 0.8f }) }
-            }
+            row.addView(thumb, LinearLayout.LayoutParams(dp(THUMB_DP), dp(THUMB_DP)))
+            row.addView(bodyView.apply { setPadding(dp(12f), 0, 0, 0) })
+            cardView.addView(row)
+            loadThumbnail(item, thumb)
+        } else {
+            cardView.addView(bodyView)
+        }
+        model.detail?.let {
+            cardView.addView(text(it, 13f).apply { alpha = 0.8f; maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
         }
 
         if (model.linkButtons) {
@@ -276,7 +300,7 @@ class ArrivalOverlay(
             openIntentFor(item)?.let { intent ->
                 buttons.addView(button("Open", "Open link") { open(intent) })
             }
-            buttons.addView(button("Copy", "Copy link") { copy(item.text.orEmpty()) })
+            model.copyText?.let { link -> buttons.addView(button("Copy", "Copy link") { copy(link) }) }
             cardView.addView(buttons)
         }
 
@@ -423,58 +447,6 @@ class ArrivalOverlay(
         }
     }
 
-    /** A card that can be swiped sideways off the screen ([onSwiped]); its buttons still take taps. */
-    private class SwipeCard(context: Context, private val onSwiped: () -> Unit) : LinearLayout(context) {
-        private val slop = ViewConfiguration.get(context).scaledTouchSlop
-        private var downX = 0f
-        private var dragging = false
-
-        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = ev.rawX
-                    dragging = false
-                }
-                MotionEvent.ACTION_MOVE -> if (abs(ev.rawX - downX) > slop) dragging = true
-            }
-            return dragging
-        }
-
-        override fun onTouchEvent(ev: MotionEvent): Boolean {
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = ev.rawX
-                    dragging = false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = ev.rawX - downX
-                    if (abs(dx) > slop) dragging = true
-                    if (dragging) {
-                        translationX = dx
-                        alpha = 1f - min(1f, abs(dx) / width.coerceAtLeast(1))
-                    }
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (dragging) {
-                        if (abs(translationX) > width / SWIPE_FRACTION) onSwiped() else springBack()
-                    } else if (isClickable) {
-                        performClick()
-                    }
-                    dragging = false
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    springBack()
-                    dragging = false
-                }
-            }
-            return true
-        }
-
-        private fun springBack() {
-            animate().translationX(0f).alpha(1f).setStartDelay(0).setDuration(150).start()
-        }
-    }
-
     private companion object {
         const val TAG = "SeamArrival"
         const val CLIP_LABEL = "SeamShare"
@@ -482,8 +454,5 @@ class ArrivalOverlay(
         const val CARD_DROP_DP = 24f
         const val CARD_DROP_MS = 250L
         const val THUMB_DP = 56f
-
-        /** A swipe past a third of the card's width removes it. */
-        const val SWIPE_FRACTION = 3f
     }
 }

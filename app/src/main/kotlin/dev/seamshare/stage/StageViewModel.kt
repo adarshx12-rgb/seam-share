@@ -325,9 +325,10 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         var done = 0L
         var shown = -1
         var anyFailed = false
+        val lastSent = openable.lastIndexOf(true) // items that cannot be opened are never sent
         items.forEachIndexed { i, item ->
             val result = if (!openable[i]) SendResult.FAILED else {
-                deps.send(device.endpoint, secret, wireMeta(item.meta, i, items.size, once), item.body) { sent, _ ->
+                deps.send(device.endpoint, secret, wireMeta(item.meta, i, lastSent, once), item.body) { sent, _ ->
                     // On Ktor's writer coroutine: post to the main thread, at most once per 0.1 %.
                     val p = sendProgress(done, sent, item.meta.size, total)
                     val step = (p * 1000).toInt()
@@ -398,14 +399,15 @@ internal fun portalsOf(nearby: List<NearbyDevice>, known: List<Peer>, phase: Sen
 }
 
 /**
- * The meta sent for item [index] of a card of [count]: under a "just this once" grant ([once])
- * every item but the last says more follows, so the one grant covers the whole card.
+ * The meta sent for item [index] of a card whose last item to be sent is [lastSent]: under a
+ * "just this once" grant ([once]) every item sent before that one says more follows, so the one
+ * grant covers the whole card, and the last one sent settles it.
  */
-internal fun wireMeta(meta: ItemMeta, index: Int, count: Int, once: Boolean): ItemMeta =
-    meta.copy(more = once && index < count - 1)
+internal fun wireMeta(meta: ItemMeta, index: Int, lastSent: Int, once: Boolean): ItemMeta =
+    meta.copy(more = once && index < lastSent)
 
 /**
- * The whole card's progress:[doneBytes] of earlier items plus [sentInItem] of the current one
+ * The whole card's progress: [doneBytes] of earlier items plus [sentInItem] of the current one
  * (capped at its [itemSize]; a text's request is a little bigger than its text) over [totalBytes].
  */
 internal fun sendProgress(doneBytes: Long, sentInItem: Long, itemSize: Long, totalBytes: Long): Float {

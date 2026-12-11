@@ -73,6 +73,65 @@ class ArrivalRulesTest {
     }
 
     @Test
+    fun aLinkCopiesTheTrimmedAddressItShowsAndSaysWhatItIs() {
+        val card = arrivalCard(item(Kind.LINK, " https://a.example/x \n"))
+        assertEquals("https://a.example/x", card.copyText)
+        assertEquals(card.detail, card.copyText)
+        assertEquals(ArrivalBody.HOST, card.bodyStyle)
+        assertNull(arrivalCard(item(Kind.TEXT, "x")).copyText)
+    }
+
+    @Test
+    fun aLongHostKeepsItsEnd() {
+        assertEquals("bank.example.com.secure-login.attacker.net", linkHost("https://bank.example.com.secure-login.attacker.net/"))
+        val long = "bank.example.com." + "a".repeat(60) + ".secure-login.attacker.net"
+        val shown = linkHost("https://$long/login")!!
+        assertEquals(64, shown.length)
+        assertTrue(shown.startsWith("…"))
+        assertTrue(shown.endsWith("a.secure-login.attacker.net"))
+    }
+
+    @Test
+    fun anIdnHostIsShownInItsAsciiForm() {
+        val shown = linkHost("https://bаnk.example/login")!! // a Cyrillic `а`
+        assertTrue(shown, shown.startsWith("xn--"))
+        assertTrue(shown.endsWith(".example"))
+        assertEquals("example.com", linkHost("https://example.com"))
+    }
+
+    @Test
+    fun receivedTextIsShownWithoutBidiOrControlCharactersButKeepsItsLines() {
+        val card = arrivalCard(item(Kind.TEXT, "pay‮to\u0007\n\tnow"))
+        assertEquals("pay�to�\n\tnow", card.body)
+        val link = arrivalCard(item(Kind.LINK, "https://a.example/‮gpj.exe"))
+        assertEquals("https://a.example/�gpj.exe", link.detail)
+        assertEquals("https://a.example/‮gpj.exe", link.copyText) // the clipboard keeps the original
+    }
+
+    @Test
+    fun theAnnouncedSummaryIsCutAt120Chars() {
+        val card = arrivalCard(item(Kind.TEXT, "a".repeat(400)))
+        assertEquals("From Pixel: " + "a".repeat(119) + "…", card.announcement)
+        val emoji = arrivalCard(item(Kind.TEXT, "a".repeat(118) + "😀" + "b".repeat(10)))
+        assertEquals("From Pixel: " + "a".repeat(118) + "…", emoji.announcement)
+    }
+
+    @Test
+    fun theCardLingersForTheAccessibilityTimeoutWhenLonger() {
+        assertEquals(ARRIVAL_LINGER_MS, lingerMs(ARRIVAL_LINGER_MS.toInt()))
+        assertEquals(ARRIVAL_LINGER_MS, lingerMs(1_000))
+        assertEquals(30_000L, lingerMs(30_000))
+    }
+
+    @Test
+    fun anArrivalGoesToTheOverlayOnlyInUseWithThePermissionAndNoPairingQuestion() {
+        assertEquals(ArrivalRoute.OVERLAY, arrivalRoute(away = false, canOverlay = true, promptOnScreen = false))
+        assertEquals(ArrivalRoute.NOTIFICATION, arrivalRoute(away = true, canOverlay = true, promptOnScreen = false))
+        assertEquals(ArrivalRoute.NOTIFICATION, arrivalRoute(away = false, canOverlay = false, promptOnScreen = false))
+        assertEquals(ArrivalRoute.NOTIFICATION, arrivalRoute(away = false, canOverlay = true, promptOnScreen = true))
+    }
+
+    @Test
     fun aLinkThatIsNotAWebAddressShowsJustTheText() {
         assertNull(linkHost("javascript:alert(1)"))
         assertNull(linkHost("file:///sdcard/x"))

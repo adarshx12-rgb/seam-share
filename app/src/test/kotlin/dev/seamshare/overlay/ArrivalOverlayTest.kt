@@ -1,18 +1,25 @@
 package dev.seamshare.overlay
 
 import android.app.Application
+import android.app.KeyguardManager
+import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
 import dev.seamshare.core.Kind
 import dev.seamshare.data.Direction
 import dev.seamshare.data.ShelfItem
 import dev.seamshare.data.ShelfState
+import dev.seamshare.stage.StageActivity
 import kotlinx.coroutines.android.asCoroutineDispatcher
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -25,7 +32,10 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowSettings
 import java.time.Duration
 
-/** The overlay window's life: shown, stacked, timed out, swiped, removed on screen-off. */
+/**
+ * The overlay window's life: shown, stacked, timed out (not mid-drag), swiped or dismissed by
+ * accessibility, removed on screen-off, a lock or a revoked permission; and its taps.
+ */
 @RunWith(RobolectricTestRunner::class)
 class ArrivalOverlayTest {
     private val app = ApplicationProvider.getApplicationContext<Application>()
@@ -92,6 +102,114 @@ class ArrivalOverlayTest {
 
         overlay.show(text("again")) // the stack started over
         assertEquals(listOf("From Pixel", "again", "Copied"), texts(windows().single()))
+    }
+
+    private fun file(name: String) = text("x").copy(kind = Kind.FILE, name = name, text = null, uri = "content://media/7", mime = "application/pdf")
+    private fun link(url: String) = text(url).copy(kind = Kind.LINK, name = "Link")
+
+    private fun card(v: View = windows().single()): SwipeCard =
+        v as? SwipeCard ?: (v as ViewGroup).let { g -> (0 until g.childCount).firstNotNullOf { runCatching { card(g.getChildAt(it)) }.getOrNull() } }
+
+    private fun touch(view: View, action: Int, x: Float) {
+        val ev = MotionEvent.obtain(0, 0, action, x, 10f, 0)
+        view.dispatchTouchEvent(ev)
+        ev.recycle()
+    }
+
+    @Test
+    fun aSidewaysSwipeRemovesTheCard() {
+        ShadowSettings.setCanDrawOverlays(true)
+        overlay.show(text("x"))
+        val c = card()
+        touch(c, MotionEvent.ACTION_DOWN, 0f)
+        touch(c, MotionEvent.ACTION_MOVE, 2_000f)
+        touch(c, MotionEvent.ACTION_UP, 2_000f)
+        assertTrue(windows().isEmpty())
+    }
+
+    @Test
+    fun theTimerWaitsWhileTheCardIsDragged() {
+        ShadowSettings.setCanDrawOverlays(true)
+        overlay.show(text("x"))
+        val c = card()
+        touch(c, MotionEvent.ACTION_DOWN, 100f)
+        touch(c, MotionEvent.ACTION_MOVE, 140f) // past the touch slop: a drag
+        looper.idleFor(Duration.ofMillis(ARRIVAL_LINGER_MS * 2))
+        assertEquals(1, windows().size)
+        touch(c, MotionEvent.ACTION_CANCEL, 140f) // let go without a swipe: the 6 s start again
+        looper.idleFor(Duration.ofMillis(ARRIVAL_LINGER_MS - 1))
+        assertEquals(1, windows().size)
+        looper.idleFor(Duration.ofMillis(1))
+        assertTrue(windows().isEmpty())
+    }
+
+    @Test
+    fun accessibilityServicesCanDismissTheCard() {
+        ShadowSettings.setCanDrawOverlays(true)
+        overlay.show(text("x"))
+        val c = card()
+        val info = c.createAccessibilityNodeInfo()
+        assertTrue(info.isDismissable)
+        assertTrue(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_DISMISS })
+        assertTrue(c.performAccessibilityAction(AccessibilityNodeInfo.ACTION_DISMISS, null))
+        assertTrue(windows().isEmpty())
+    }
+
+    @Test
+    fun aFileNoAppCanOpenSaysSoAndStays() {
+        ShadowSettings.setCanDrawOverlays(true)
+        shadowOf(app).checkActivities(true) // nothing can open a PDF here
+        overlay.show(file("report.pdf"))
+        assertTrue(card().performClick())
+        assertEquals(NO_APP, texts(windows().single()).last())
+    }
+
+    @Test
+    fun aTapOnAStackOpensTheShelf() {
+        ShadowSettings.setCanDrawOverlays(true)
+        overlay.show(text("one"))
+        overlay.show(file("two.pdf"))
+        assertTrue(card().performClick())
+        val started = shadowOf(app).nextStartedActivity
+        assertEquals(StageActivity::class.java.name, started.component?.className)
+        assertTrue(started.getBooleanExtra(StageActivity.EXTRA_OPEN_SHELF, false))
+        assertTrue(windows().isEmpty())
+    }
+
+    @Test
+    fun aLinkShowsTheEndOfItsHostAndCopiesTheTrimmedAddress() {
+        ShadowSettings.setCanDrawOverlays(true)
+        overlay.show(link("  https://bank.example.com.secure-login.attacker.net/x  "))
+        val host = (windows().single() as ViewGroup).let { all(it) }.filterIsInstance<TextView>()
+            .first { it.text.toString() == "bank.example.com.secure-login.attacker.net" }
+        assertEquals(TextUtils.TruncateAt.START, host.ellipsize)
+        all(windows().single()).filterIsInstance<Button>().first { it.text == "Copy" }.performClick()
+        val clip = app.getSystemService(ClipboardManager::class.java).primaryClip!!
+        assertEquals("https://bank.example.com.secure-login.attacker.net/x", clip.getItemAt(0).text.toString())
+    }
+
+    private fun all(v: View): List<View> = listOf(v) + ((v as? ViewGroup)?.let { g -> (0 until g.childCount).flatMap { all(g.getChildAt(it)) } } ?: emptyList())
+
+    @Test
+    fun aLockBeforeTheShowGivesTheNotificationAndRemovesTheCard() {
+        ShadowSettings.setCanDrawOverlays(true)
+        overlay.show(text("one"))
+        shadowOf(app.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(true)
+        try {
+            assertFalse(overlay.show(text("two")))
+            assertTrue(windows().isEmpty())
+        } finally {
+            shadowOf(app.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(false)
+        }
+    }
+
+    @Test
+    fun aRevokedPermissionGivesTheNotificationAndRemovesTheCard() {
+        ShadowSettings.setCanDrawOverlays(true)
+        overlay.show(text("one"))
+        ShadowSettings.setCanDrawOverlays(false)
+        assertFalse(overlay.show(text("two")))
+        assertTrue(windows().isEmpty())
     }
 
     @Test

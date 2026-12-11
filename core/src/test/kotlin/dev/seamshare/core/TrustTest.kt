@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -158,6 +159,60 @@ class TrustTest {
         assertArrayEquals(s, g.peek("a"))
         clock.now += 1
         assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun aLongItemIsRenewedWhateverOtherTrafficCameMeanwhile() {
+        g.grant("a", s)
+        g.grant("b", s1)
+        val taken = g.take("a")!!
+        clock.now += 300_000 // a 5-minute item ...
+        assertNull(g.take("b")) // ... while another sender's (expired) grant was tried
+        assertTrue(g.renew("a", taken))
+        assertArrayEquals(s, g.peek("a"))
+    }
+
+    @Test
+    fun aLongSendStillFindsItsTakenGrantToSettleOrRestore() {
+        g.grant("a", s)
+        g.grant("b", s1)
+        val taken = g.take("a")!!
+        clock.now += 300_000
+        g.take("b")
+        g.restore("a", taken) // expired: not put back, but the entry is found and cleared
+        assertNull(g.peek("a"))
+        assertFalse(g.renew("a", taken)) // gone after the restore
+    }
+
+    private val names = OnceNames(clock)
+
+    @Test
+    fun aOnceNameIsRenewedOnlyWhileItIsStillTheSameEntry() {
+        names.put("a", "Ann")
+        val dropped = names.get("a")!!
+        names.drop("a") // e.g. a block at /pair
+        names.renew("a", dropped)
+        assertNull(names.get("a"))
+
+        names.put("a", "Ann")
+        val old = names.get("a")!!
+        names.put("a", "Newer")
+        names.renew("a", old)
+        assertEquals("Newer", names.get("a")!!.name)
+    }
+
+    @Test
+    fun aHeldOnceNameOutlivesItsTtlUntilReleased() {
+        names.put("a", "Ann")
+        val held = names.hold("a")!!
+        clock.now += 300_000 // a 5-minute item, while other senders paired
+        names.put("b", "Bob")
+        assertSame(held, names.get("a"))
+        names.renew("a", held)
+        names.release(held)
+        assertEquals("Ann", names.get("a")!!.name)
+        clock.now += OnceGrants.TTL_MS + 1
+        assertNull(names.get("a")) // released and not renewed again: it ages out
     }
 
     @Test

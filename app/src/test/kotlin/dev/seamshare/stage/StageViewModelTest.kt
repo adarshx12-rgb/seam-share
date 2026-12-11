@@ -1,6 +1,7 @@
 package dev.seamshare.stage
 
 import android.content.Context
+import android.net.Uri
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import dev.seamshare.core.Endpoint
@@ -286,6 +287,17 @@ class StageViewModelTest {
         val sent = shareWithNewAnswering(always = false, text("one"), file("two.pdf", 4), text("three"))
         assertEquals(listOf(true, true, false), sent.map { it.more })
         assertEquals(listOf("Text", "two.pdf", "Text"), sent.map { it.name })
+    }
+
+    @Test
+    fun justThisOnceWithAnUnopenableLastItemEndsTheCardOnTheLastItemSent() {
+        val gone = OutItem(
+            ItemMeta(Kind.FILE, "gone.pdf", 4, "application/pdf"),
+            ItemBody.Stream(UriSource(context.contentResolver, Uri.parse("content://nobody.test/gone"))), null, "content://nobody.test/gone",
+        )
+        val sent = shareWithNewAnswering(always = false, text("one"), text("two"), gone)
+        assertEquals(listOf(true, false), sent.map { it.more }) // "two" settles the grant
+        assertEquals(listOf(ShelfState.OK, ShelfState.OK, ShelfState.FAILED), deps.rows.map { it.state })
     }
 
     @Test

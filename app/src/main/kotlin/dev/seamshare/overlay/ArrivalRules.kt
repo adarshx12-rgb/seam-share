@@ -4,7 +4,9 @@ import android.os.Handler
 import dev.seamshare.core.Kind
 import dev.seamshare.data.ShelfItem
 import dev.seamshare.inbox.webUriOf
+import dev.seamshare.ui.displayHost
 import dev.seamshare.ui.displayName
+import dev.seamshare.ui.displayText
 import java.util.Locale
 
 /** How long the arrival card stays after the most recent arrival. */
@@ -16,43 +18,72 @@ internal const val MAX_PREVIEW_LINES = 4
 /** ... and at most this many chars. */
 internal const val MAX_PREVIEW_CHARS = 500
 
-/** What the arrival card shows for one item; see [arrivalCard]. */
+/** How the card's main line is laid out. */
+internal enum class ArrivalBody {
+    /** A text's first lines (up to [MAX_PREVIEW_LINES]). */
+    PREVIEW,
+
+    /** A link's host: one bold line that always shows its end. */
+    HOST,
+
+    /** A file name: up to two lines, cut in the middle. */
+    NAME,
+}
+
+/** What the arrival card shows for one item; see [arrivalCard]. The view renders this alone. */
 internal data class ArrivalCard(
     /** `From <name>`. */
     val header: String,
-    /** The text's first lines, the link's host, or the file name. */
+    /** The text's first lines, the link's host, or the file name; made safe to show. */
     val body: String,
-    /** The link's address, a file's size; null otherwise. */
+    val bodyStyle: ArrivalBody,
+    /** The link's address, a file's size; null otherwise. One line. */
     val detail: String?,
     /** `Copied` for text and links (the inbox put them on the clipboard). */
     val caption: String?,
     /** `Open` and `Copy` buttons (links). */
     val linkButtons: Boolean,
+    /** What `Copy` puts on the clipboard: the link as received, trimmed (the address the card shows). */
+    val copyText: String?,
     /** A thumbnail is loaded (images and videos). */
     val thumbnail: Boolean,
     /** A tap on the card opens the item (images, videos and files). */
     val opensOnTap: Boolean,
-    /** Said once by accessibility services: `From <name>: <summary>`. */
+    /** Said once by accessibility services: `From <name>: <summary>`, the summary at most [MAX_ANNOUNCED_CHARS]. */
     val announcement: String,
 )
 
+/** The longest summary an accessibility service announces, in chars. */
+internal const val MAX_ANNOUNCED_CHARS = 120
+
 internal fun arrivalCard(item: ShelfItem): ArrivalCard {
-    val from = displayName(item.peerName)
-    val header = "From $from"
+    val header = "From ${displayName(item.peerName)}"
+    fun announce(summary: String) = "$header: ${cutAt(summary, MAX_ANNOUNCED_CHARS)}"
     return when (item.kind) {
         Kind.TEXT -> {
-            val preview = previewText(item.text.orEmpty())
-            ArrivalCard(header, preview, null, COPIED, false, false, false, "$header: $preview")
+            val preview = displayText(previewText(item.text.orEmpty()), keepLines = true)
+            ArrivalCard(
+                header, preview, ArrivalBody.PREVIEW, detail = null, caption = COPIED, linkButtons = false, copyText = null,
+                thumbnail = false, opensOnTap = false, announcement = announce(preview),
+            )
         }
         Kind.LINK -> {
-            val url = previewText(item.text.orEmpty().trim()).replace('\n', ' ')
-            val host = linkHost(item.text)
-            ArrivalCard(header, host ?: url, url.takeIf { host != null }, COPIED, true, false, false, "$header: $url")
+            val link = item.text.orEmpty().trim()
+            val url = displayText(previewText(link).replace('\n', ' '))
+            val host = linkHost(link)
+            ArrivalCard(
+                header, host ?: url, if (host != null) ArrivalBody.HOST else ArrivalBody.PREVIEW, detail = url.takeIf { host != null },
+                caption = COPIED, linkButtons = true, copyText = link, thumbnail = false, opensOnTap = false, announcement = announce(url),
+            )
         }
-        Kind.IMAGE, Kind.VIDEO ->
-            ArrivalCard(header, item.name, null, null, false, true, true, "$header: ${item.name}")
-        Kind.FILE ->
-            ArrivalCard(header, item.name, humanSize(item.size), null, false, false, true, "$header: ${item.name}")
+        Kind.IMAGE, Kind.VIDEO -> ArrivalCard(
+            header, item.name, ArrivalBody.NAME, detail = null, caption = null, linkButtons = false, copyText = null,
+            thumbnail = true, opensOnTap = true, announcement = announce(item.name),
+        )
+        Kind.FILE -> ArrivalCard(
+            header, item.name, ArrivalBody.NAME, detail = humanSize(item.size), caption = null, linkButtons = false, copyText = null,
+            thumbnail = false, opensOnTap = true, announcement = announce(item.name),
+        )
     }
 }
 
@@ -67,12 +98,18 @@ internal fun previewText(text: String): String {
     return lines.substring(0, end) + "…"
 }
 
-/**
- * The host a link really goes to (after any `user@`), made safe to show; null unless the link is
- * a web address, as only those are ever opened.
- */
-internal fun linkHost(text: String?): String? = webUriOf(text)?.host?.let(::displayName)
+/** [s] in at most [max] chars, the last an ellipsis when cut; never splits a surrogate pair. */
+private fun cutAt(s: String, max: Int): String {
+    if (s.length <= max) return s
+    val end = if (Character.isHighSurrogate(s[max - 2])) max - 2 else max - 1
+    return s.substring(0, end) + "…"
+}
 
+/**
+ * The host a link really goes to (after any `user@`), as [displayHost] shows it: its end kept,
+ * an IDN host in `xn--` form; null unless the link is a web address, as only those are ever opened.
+ */
+internal fun linkHost(text: String?): String? = webUriOf(text)?.host?.let(::displayHost)
 /** Bytes in binary units with one decimal (`2.0 MB`); below 1 KB in bytes (`512 B`). */
 internal fun humanSize(bytes: Long): String {
     val b = bytes.coerceAtLeast(0)
@@ -119,8 +156,22 @@ internal suspend fun deliverArrival(away: () -> Boolean, showOverlay: suspend ()
     notify()
 }
 
+/** Where an arrival goes, decided again on the main thread at the moment it would show. */
+internal enum class ArrivalRoute { OVERLAY, NOTIFICATION }
+
+/**
+ * The overlay only while someone looks at the phone ([away] false), the overlay permission is
+ * still granted ([canOverlay]), and no pairing question is on screen ([promptOnScreen]: the
+ * card must not cover it). Anything else gets the notification.
+ */
+internal fun arrivalRoute(away: Boolean, canOverlay: Boolean, promptOnScreen: Boolean): ArrivalRoute =
+    if (!away && canOverlay && !promptOnScreen) ArrivalRoute.OVERLAY else ArrivalRoute.NOTIFICATION
+
+/** How long the card stays: [ARRIVAL_LINGER_MS], or the user's accessibility timeout if longer. */
+internal fun lingerMs(recommendedMs: Int): Long = maxOf(ARRIVAL_LINGER_MS, recommendedMs.toLong())
+
 /** Runs [onExpire] [delayMs] after the most recent [restart] on [handler]'s thread; [cancel] stops it. */
-internal class RestartingTimer(private val handler: Handler, private val delayMs: Long, private val onExpire: () -> Unit) {
+internal class RestartingTimer(private val handler: Handler, var delayMs: Long, private val onExpire: () -> Unit) {
     private val fire = Runnable { onExpire() }
 
     fun restart() {
