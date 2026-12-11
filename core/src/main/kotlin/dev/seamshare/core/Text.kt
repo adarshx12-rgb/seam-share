@@ -73,6 +73,13 @@ private fun capLength(name: String): String {
     return longestPrefix(name, MAX_FILE_NAME_CHARS, MAX_FILE_NAME_BYTES)
 }
 
+/**
+ * [base] cut by whole code points so that `base + tail` stays within the file-name limits; [tail]
+ * (a suffix and/or extension) is always kept whole. Returns [tail] alone if it does not fit at all.
+ */
+internal fun fitWithTail(base: String, tail: String): String =
+    longestPrefix(base, MAX_FILE_NAME_CHARS - tail.length, MAX_FILE_NAME_BYTES - utf8Length(tail)) + tail
+
 private fun fits(s: String, maxChars: Int, maxBytes: Long): Boolean =
     s.length <= maxChars && utf8Length(s) <= maxBytes
 
