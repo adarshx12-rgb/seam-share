@@ -10,7 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OrbRulesTest {
-    private val size = 192 // the orb's window, px
+    private val size = 168 // the orb's 56 dp window at density 3, px
 
     // A 1080 x 2400 phone: status bar 120 px on top, navigation bar 60 px at the bottom.
     private val portrait = OrbArea(width = 1080, height = 2400, left = 0, top = 120, right = 0, bottom = 60)
@@ -30,9 +30,10 @@ class OrbRulesTest {
     @Test
     fun snapsToTheNearerEdge() {
         assertFalse(nearerEdgeIsRight(x = 0, portrait, size))
-        assertFalse(nearerEdgeIsRight(x = 300, portrait, size)) // centre 396 < 540
-        assertTrue(nearerEdgeIsRight(x = 500, portrait, size)) // centre 596 > 540
-        assertTrue(nearerEdgeIsRight(x = 444, portrait, size)) // centre exactly in the middle: right
+        assertFalse(nearerEdgeIsRight(x = 300, portrait, size)) // centre 384 < 540
+        assertTrue(nearerEdgeIsRight(x = 500, portrait, size)) // centre 584 > 540
+        assertTrue(nearerEdgeIsRight(x = 456, portrait, size)) // centre exactly in the middle: right
+        assertFalse(nearerEdgeIsRight(x = 455, portrait, size))
         // The usable middle moves with the navigation bar on the right: (0 + 2270) / 2 = 1135.
         assertFalse(nearerEdgeIsRight(x = 1135 - size / 2 - 1, landscape, size))
         assertTrue(nearerEdgeIsRight(x = 1135 - size / 2 + 1, landscape, size))

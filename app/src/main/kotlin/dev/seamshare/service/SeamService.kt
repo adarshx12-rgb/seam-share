@@ -37,11 +37,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.Inet4Address
@@ -172,7 +172,11 @@ class SeamService : Service() {
             combine(nearby, graph.trust.observe(), ::orbDimmed)
                 .distinctUntilChanged()
                 .flowOn(Dispatchers.Default)
-                .catch { e -> Log.w(TAG, "cannot follow nearby devices for the orb", e) } // the orb keeps its state
+                .retryWhen { e, _ -> // the orb keeps its state meanwhile, then follows again
+                    Log.w(TAG, "cannot follow nearby devices for the orb; retrying", e)
+                    delay(ORB_RETRY_MS)
+                    true
+                }
                 .collect { dimmed -> orb.setDimmed(dimmed) }
         }
     }
@@ -315,6 +319,9 @@ class SeamService : Service() {
         const val CHANNEL_ID = "seamshare_running"
         private const val NOTIFICATION_ID = 1
         private const val TAG = "SeamService"
+
+        /** Wait before following nearby devices for the orb again after a failure. */
+        private const val ORB_RETRY_MS = 5_000L
 
         /** Waits between attempts to start the server: 2 s, 5 s, 15 s, then every 60 s. */
         private val SERVER_RETRY_MS = longArrayOf(2_000, 5_000, 15_000, 60_000)

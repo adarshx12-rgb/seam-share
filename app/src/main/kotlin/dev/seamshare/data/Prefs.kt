@@ -22,7 +22,11 @@ import kotlinx.coroutines.runBlocking
 import java.io.IOException
 import java.util.UUID
 
-/** Where the orb rests: on the right or left edge, at [yFraction] (0 top, 1 bottom) of the screen height. */
+/**
+ * Where the orb rests: on the right or left edge. [yFraction] is the orb window's top edge as a
+ * fraction of its vertical travel range: 0 with the window just below the status bar, 1 with its
+ * bottom just above the navigation bar (see `orbY` in the overlay package).
+ */
 data class OrbPosition(val onRight: Boolean, val yFraction: Float)
 
 /**

@@ -30,11 +30,8 @@ import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import androidx.compose.ui.graphics.toArgb
-import dev.seamshare.core.Peer
-import dev.seamshare.core.PeerStatus
 import dev.seamshare.data.OrbPosition
 import dev.seamshare.data.Prefs
-import dev.seamshare.net.NearbyDevice
 import dev.seamshare.ui.Holo
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -47,8 +44,9 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * The floating orb: a 48 dp circle in its own small overlay window, above every app. A drag past
- * touch slop moves it; on release it glides to the nearer side edge and its [OrbPosition] is saved.
+ * The floating orb: a 48 dp circle with a 4 dp glow in its own 56 dp overlay window, above every
+ * app. The whole window is the touch target. A drag past touch slop (by the finger that started
+ * it) moves it; on release it glides to the nearer side edge and its [OrbPosition] is saved.
  * A touch that never passes touch slop, or an accessibility click, calls [onTap]. Touches outside
  * the window go to the app underneath; the window never takes focus or the keyboard.
  *
@@ -93,12 +91,25 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
     private var placedFor: Pair<OrbArea, Int>? = null
     private var snap: ValueAnimator? = null
 
+    /** Rotation and mode size of the default display at the last check; other changes need no re-placing. */
+    private var displayKey: List<Int>? = null
+
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId == Display.DEFAULT_DISPLAY) place()
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            val key = displayKey()
+            if (key == displayKey) return // brightness, refresh rate, …: skip the inset query
+            displayKey = key
+            place()
         }
+    }
+
+    /** Read from the Display object's cached info: no call to the window manager. */
+    private fun displayKey(): List<Int> {
+        val d = defaultDisplay()
+        return listOf(d.rotation, d.mode.physicalWidth, d.mode.physicalHeight)
     }
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -177,6 +188,7 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
         view = v
         params = lp
         placedFor = area to size
+        displayKey = displayKey()
         app.getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, main)
         val screen = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
@@ -194,6 +206,7 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
         view = null
         params = null
         placedFor = null
+        displayKey = null
         cancelSnap()
         app.getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         app.unregisterReceiver(screenReceiver)
@@ -205,7 +218,10 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
         }
     }
 
-    /** After a rotation or a display or inset change: re-places the orb from its saved fraction. */
+    /**
+     * After a rotation, a display change or an inset change (a taskbar, a navigation-mode switch):
+     * re-places the orb from its saved fraction. Does nothing if the screen area is unchanged.
+     */
     private fun place() {
         val lp = params ?: return
         val at = position ?: return
@@ -350,6 +366,9 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
 
         private var tracking = false
         private var dragging = false
+
+        /** The pointer that started the gesture; only it moves the orb. */
+        private var pointerId = MotionEvent.INVALID_POINTER_ID
         private var downRawX = 0f
         private var downRawY = 0f
         private var downX = 0
@@ -408,16 +427,25 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
                     val lp = params ?: return false
                     tracking = true
                     dragging = false
+                    pointerId = event.getPointerId(0)
                     downRawX = event.rawX
                     downRawY = event.rawY
                     downX = lp.x
                     downY = lp.y
                 }
                 MotionEvent.ACTION_MOVE -> if (tracking) {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
+                    val i = event.findPointerIndex(pointerId)
+                    if (i < 0) return true
+                    val dx = event.getRawX(i) - downRawX
+                    val dy = event.getRawY(i) - downRawY
                     if (!dragging && dx * dx + dy * dy > slop.toFloat() * slop) dragging = true
                     if (dragging) dragTo(downX + dx.roundToInt(), downY + dy.roundToInt())
+                }
+                // The finger that started the gesture lifted while another stays down: that ends
+                // the gesture (no tap), so the orb never jumps to the other finger.
+                MotionEvent.ACTION_POINTER_UP -> if (tracking && event.getPointerId(event.actionIndex) == pointerId) {
+                    tracking = false
+                    settle()
                 }
                 MotionEvent.ACTION_UP -> if (tracking) {
                     tracking = false
@@ -447,6 +475,11 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
             super.onWindowVisibilityChanged(visibility)
             windowShown = visibility == VISIBLE
             refresh()
+        }
+
+        override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+            place() // an inset-only change re-clamps the orb without waiting for a gesture
+            return super.onApplyWindowInsets(insets)
         }
 
         override fun onConfigurationChanged(newConfig: Configuration) {
@@ -489,68 +522,14 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
     }
 
     private companion object {
-        const val TAG = "SeamOrb"
+        const val TAG = "SeamShare" // so `adb logcat -s SeamShare` shows why the orb is missing
         const val ORB_DP = 48f
-        const val GLOW_DP = 10f
+        /** Glow margin on each side: the window, all of it the touch target, is 56 dp square. */
+        const val GLOW_DP = 4f
         const val DIMMED_ALPHA = 0.4f
         const val SNAP_MS = 220L
 
         /** Half a pulse: bright to faint, then back, about every 2 s. */
         const val PULSE_HALF_MS = 1_000L
-    }
-}
-
-/** The screen in pixels and the insets kept clear on each side (system bars and cutout). */
-internal data class OrbArea(val width: Int, val height: Int, val left: Int, val top: Int, val right: Int, val bottom: Int)
-
-/** The window's x resting on the left or right edge, inside the side insets. */
-internal fun orbX(onRight: Boolean, area: OrbArea, size: Int): Int =
-    if (onRight) max(area.left, area.width - area.right - size) else area.left
-
-/** The window's x kept on screen and inside the side insets. */
-internal fun clampOrbX(x: Int, area: OrbArea, size: Int): Int =
-    x.coerceIn(area.left, max(area.left, area.width - area.right - size))
-
-/** The window's y kept on screen and clear of the status and navigation bars; just below the status bar if it cannot fit. */
-internal fun clampOrbY(y: Int, area: OrbArea, size: Int): Int =
-    y.coerceIn(area.top, max(area.top, area.height - area.bottom - size))
-
-/**
- * The window's y for [yFraction]: 0 just below the status bar, 1 just above the navigation bar,
- * in between proportionally. The same fraction gives the same relative place after a rotation.
- */
-internal fun orbY(yFraction: Float, area: OrbArea, size: Int): Int {
-    val lo = area.top
-    val hi = area.height - area.bottom - size
-    if (hi <= lo) return lo
-    return lo + (yFraction.coerceIn(0f, 1f) * (hi - lo)).roundToInt()
-}
-
-/** The inverse of [orbY]; 0.5 when the orb cannot move vertically at all. */
-internal fun orbYFraction(y: Int, area: OrbArea, size: Int): Float {
-    val lo = area.top
-    val hi = area.height - area.bottom - size
-    if (hi <= lo) return 0.5f
-    return ((y - lo).toFloat() / (hi - lo)).coerceIn(0f, 1f)
-}
-
-/** True if the window at [x] is nearer the right edge than the left (the middle counts as right). */
-internal fun nearerEdgeIsRight(x: Int, area: OrbArea, size: Int): Boolean {
-    val centre = x + size / 2
-    return 2 * centre >= area.left + (area.width - area.right)
-}
-
-/**
- * Dimmed when no trusted device is nearby and no visible device that is neither trusted nor
- * blocked is nearby. A blocked device never lights the orb; a trusted one does even when hidden.
- */
-internal fun orbDimmed(nearby: List<NearbyDevice>, known: List<Peer>): Boolean {
-    val status = known.associate { it.id to it.status }
-    return nearby.none { d ->
-        when (status[d.id]) {
-            PeerStatus.TRUSTED -> true
-            PeerStatus.BLOCKED -> false
-            null -> d.visible
-        }
     }
 }
