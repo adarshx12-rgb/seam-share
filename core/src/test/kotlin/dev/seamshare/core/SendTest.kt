@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assertions.fail
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
@@ -87,8 +88,9 @@ class SendTest {
 
     // ---- set-up helpers -------------------------------------------------------------------
 
-    private fun startServer(): Endpoint {
+    private fun startServer(receiveIdleMs: Long? = null): Endpoint {
         val server = SeamServer(serverInfo, trust, once, limiter, prompter, inbox, { true }, clock)
+        receiveIdleMs?.let { server.receiveIdleTimeoutMs = it }
         servers += server
         return Endpoint("127.0.0.1", server.start("127.0.0.1"))
     }
@@ -180,11 +182,19 @@ class SendTest {
                 // The server may answer and close before reading everything.
             }
         }
-        val statusLine = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.ISO_8859_1)).readLine()
-        writer.join(5_000)
+        val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.ISO_8859_1))
+        val statusLine = reader.readLine()
         assertNotNull(statusLine, "no response")
+        lastResponseHeaders = generateSequence { reader.readLine() }.takeWhile { it.isNotEmpty() }.toList()
+        writer.join(5_000)
         statusLine.split(' ')[1].toInt()
     }
+
+    /** Header lines of the last [rawSend] response. */
+    private var lastResponseHeaders: List<String> = emptyList()
+
+    private fun assertConnectionClosed() =
+        assertTrue(lastResponseHeaders.any { it.equals("Connection: close", ignoreCase = true) }, "$lastResponseHeaders")
 
     /** Waits until the server has opened [count] sinks (and so is reading the last body). */
     private fun awaitSinkOpened(count: Int = 1) = eventually { inbox.metas.size >= count }
@@ -332,6 +342,7 @@ class SendTest {
     }
 
     @Test
+    @Timeout(15) // a server that drained the body would make the writes below block, not fail
     fun refusedUploadIsNotDrained() {
         val target = startServer()
         val size = 64L * 1024 * 1024
@@ -630,7 +641,80 @@ class SendTest {
         assertEquals(SendResult.OK, sendText(target, "old key again", key = secret))
 
         assertEquals(listOf("old key", "once key", "old key again"), inbox.texts)
-        assertTrue(inbox.senders.all { it == PeerInfo(clientInfo.id, "Trusted Name") })
+        // Sent with the once secret: attributed to the name given at that /pair, not the trusted one.
+        val trusted = PeerInfo(clientInfo.id, "Trusted Name")
+        assertEquals(listOf(trusted, clientInfo, trusted), inbox.senders)
+    }
+
+    // ---- stalled senders and unexpected inbox errors -----------------------------------------
+
+    @Test
+    fun stalledFileSenderIsCutOffAfterIdleTimeout() {
+        once.grant(clientInfo.id, secret)
+        val target = startServer(receiveIdleMs = 300)
+
+        // Half the body, then silence (no FIN, no RST): the server must give up on its own.
+        val status = rawSend(target, signedHeaders(fileMeta(10)), ByteArray(5), contentLength = 10)
+
+        assertEquals(400, status)
+        eventually { inbox.aborted == 1 && inbox.failedCount == 1 }
+        assertTrue(inbox.committed.isEmpty())
+        assertEquals(0, inbox.unsettledSinks)
+        eventually { once.peek(clientInfo.id) != null } // the grant was not used up
+    }
+
+    @Test
+    fun stalledTextSenderIsCutOffAfterIdleTimeout() {
+        trustClient()
+        val target = startServer(receiveIdleMs = 300)
+        val json = textJson("hello there")
+
+        val status = rawSend(target, signedHeaders(textMeta("hello there")), json.copyOf(5), "application/json", contentLength = json.size.toLong())
+
+        assertEquals(400, status)
+        assertEquals(0, inbox.callCount)
+    }
+
+    @Test
+    fun failedCommitAbortsAndIs507() {
+        trustClient()
+        inbox.failCommit = true
+        val target = startServer()
+        val meta = fileMeta(10)
+
+        assertEquals(SendResult.FAILED, send(target, meta, bytesBody(ByteArray(10))))
+        assertEquals(507, rawSend(target, signedHeaders(meta), ByteArray(10)))
+
+        eventually { inbox.aborted == 2 && inbox.failedCount == 2 }
+        assertTrue(inbox.committed.isEmpty())
+        assertEquals(0, inboxDir.listFiles()!!.size)
+    }
+
+    @Test
+    fun unexpectedOpenFileErrorIs500AndClosesConnection() {
+        trustClient()
+        inbox.crashOpen = true
+        val target = startServer()
+        val meta = fileMeta(10)
+
+        assertEquals(500, rawSend(target, signedHeaders(meta), ByteArray(10)))
+
+        assertConnectionClosed()
+        assertEquals(listOf(clientInfo to meta), inbox.failures)
+    }
+
+    @Test
+    fun throwingFailedCallbackStillSettlesTheSink() {
+        once.grant(clientInfo.id, secret)
+        inbox.crashFailed = true
+        val target = startServer()
+
+        assertEquals(500, rawSend(target, signedHeaders(fileMeta(10)), ByteArray(4), contentLength = null))
+
+        assertConnectionClosed()
+        assertEquals(1, inbox.aborted)
+        assertEquals(0, inbox.unsettledSinks)
+        assertNotNull(once.peek(clientInfo.id))
     }
 
     // ---- header hygiene ----------------------------------------------------------------------

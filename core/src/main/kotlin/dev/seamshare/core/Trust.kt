@@ -72,6 +72,15 @@ class OnceGrants(private val clock: Clock) {
         if (id !in grants && !isExpired(g)) grants[id] = g
     }
 
+    /**
+     * Forgets a grant removed by [take] once it has been used, so its secret is not kept until it
+     * expires. Does nothing if [secret] is not the taken grant's; never touches a live grant.
+     */
+    @Synchronized
+    fun settle(id: String, secret: ByteArray) {
+        if (taken[id]?.secret?.contentEquals(secret) == true) taken.remove(id)
+    }
+
     /** Uses up the grant, including one currently taken (so it cannot be restored). */
     @Synchronized
     fun consume(id: String) {

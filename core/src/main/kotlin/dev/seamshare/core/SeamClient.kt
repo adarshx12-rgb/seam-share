@@ -8,7 +8,6 @@ import io.ktor.client.plugins.HttpTimeoutConfig
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.header
-import io.ktor.client.request.post
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsChannel
@@ -85,19 +84,20 @@ class SeamClient(private val self: PeerInfo, private val clock: Clock) {
         val keys = KeyAgreement()
         val request = WireJson.encodeToString(PairRequest.serializer(), PairRequest(self.id, self.name, keys.publicKeyB64))
         return try {
-            val response = http.post {
+            http.preparePost {
                 seamUrl(target, "pair")
                 timeout { requestTimeoutMillis = PAIR_RESPONSE_TIMEOUT_MS }
                 contentType(ContentType.Application.Json)
                 setBody(request)
-            }
-            when (response.status) {
-                HttpStatusCode.OK -> {
-                    val body = response.bodyAsChannel().readBuffer(MAX_PAIR_BODY + 1L).readByteArray()
-                    pairResultOf(body, keys::secretWithOrNull)
+            }.execute { response -> // streams the reply: at most MAX_PAIR_BODY + 1 bytes are read
+                when (response.status) {
+                    HttpStatusCode.OK -> {
+                        val body = response.bodyAsChannel().readBuffer(MAX_PAIR_BODY + 1L).readByteArray()
+                        pairResultOf(body, keys::secretWithOrNull)
+                    }
+                    HttpStatusCode.RequestTimeout -> PairResult.NoAnswer
+                    else -> PairResult.Refused
                 }
-                HttpStatusCode.RequestTimeout -> PairResult.NoAnswer
-                else -> PairResult.Refused
             }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
@@ -108,7 +108,9 @@ class SeamClient(private val self: PeerInfo, private val clock: Clock) {
     /**
      * Sends one item to [target], signed with the pairing [secret]. The body is streamed, never
      * held in memory whole. [onProgress] gets the running byte total (monotonic, at most once per
-     * 64 KiB chunk, last `(total, total)`). Never throws for network or protocol errors;
+     * 64 KiB chunk, last `(total, total)`); it runs on Ktor's request-writer coroutine, not in the
+     * caller's context, so UI code must switch to the main thread itself. It should return quickly.
+     * Never throws for network or protocol errors;
      * cancelling the caller stops the upload. [body] must match `meta.kind` (see [ItemBody]).
      */
     suspend fun send(
@@ -169,7 +171,6 @@ class SeamClient(private val self: PeerInfo, private val clock: Clock) {
             path(route)
         }
     }
-
 
     /**
      * A request body of exactly [contentLength] bytes read from [open] in chunks of up to 64 KiB.

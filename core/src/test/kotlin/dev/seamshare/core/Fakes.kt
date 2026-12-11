@@ -79,6 +79,15 @@ class RecordingInbox(private val dir: File) : Inbox {
     @Volatile var failWrites = false
     @Volatile var failOpen = false
     @Volatile var failText = false
+
+    /** Makes [FileSink.commit] throw [IOException] (the file is not committed). */
+    @Volatile var failCommit = false
+
+    /** Makes [openFile] throw an unexpected (non-I/O) exception. */
+    @Volatile var crashOpen = false
+
+    /** Makes [failed] throw after recording the call. */
+    @Volatile var crashFailed = false
     @Volatile var textGate: CompletableDeferred<Unit>? = null
 
     override suspend fun text(from: PeerInfo, meta: ItemMeta, text: String) {
@@ -91,8 +100,9 @@ class RecordingInbox(private val dir: File) : Inbox {
     }
 
     override fun openFile(from: PeerInfo, meta: ItemMeta): FileSink {
-        if (failOpen) {
+        if (failOpen || crashOpen) {
             openFailures.incrementAndGet()
+            if (crashOpen) throw IllegalStateException("content provider died")
             throw IOException("No space left on device")
         }
         openCount.incrementAndGet()
@@ -116,6 +126,7 @@ class RecordingInbox(private val dir: File) : Inbox {
             }
 
             override fun commit(): String {
+                if (failCommit) throw IOException("rename failed")
                 stream.close()
                 committed += file
                 return file.toURI().toString()
@@ -131,5 +142,6 @@ class RecordingInbox(private val dir: File) : Inbox {
 
     override fun failed(from: PeerInfo, meta: ItemMeta) {
         failures += from to meta
+        if (crashFailed) throw IllegalStateException("notification channel missing")
     }
 }

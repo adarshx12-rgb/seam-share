@@ -11,7 +11,11 @@ interface PairPrompter {
     suspend fun ask(from: PeerInfo): PairDecision?
 }
 
-/** Destination for one incoming file. Exactly one of [commit] or [abort] is called. */
+/**
+ * Destination for one incoming file. The server calls [commit] when the whole file arrived and
+ * [abort] otherwise. After a failed [commit] (one that throws) the server also calls [abort], best
+ * effort, so no partial file is left.
+ */
 interface FileSink {
     val out: OutputStream
 

@@ -224,15 +224,21 @@ class PairingTest {
     }
 
     @Test
-    fun blockForTrustedIdBlocks() {
+    fun blockClaimingTrustedIdLeavesTrustedEntryAlone() {
+        // An impostor using a trusted id must not be able to get the real device blocked or renamed.
         trust.trust(clientInfo.id, "Old Name", oldSecret)
+        once.grant(clientInfo.id, ByteArray(32) { 3 }) // an earlier "just this once" under that id
         prompter.answer = PairDecision.BLOCK
         val target = startServer()
 
         assertSame(PairResult.Blocked, pair(target))
 
-        assertEquals(PeerStatus.BLOCKED, trust.get(clientInfo.id)!!.status)
-        assertNull(trust.get(clientInfo.id)!!.secret)
+        assertTrustedEntryUnchanged()
+        assertNull(once.peek(clientInfo.id))
+        val sent = runBlocking {
+            client().send(target, oldSecret, ItemMeta(Kind.TEXT, "clip", 2, "text/plain"), ItemBody.Text("hi"))
+        }
+        assertSame(SendResult.OK, sent)
     }
 
     @Test

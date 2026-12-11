@@ -111,6 +111,33 @@ class TrustTest {
     }
 
     @Test
+    fun settleForgetsTheTakenGrant() {
+        g.grant("a", s)
+        val taken = g.take("a")!!
+        g.settle("a", taken)
+        g.restore("a", taken)
+        assertNull(g.peek("a"))
+    }
+
+    @Test
+    fun settleWithAnotherSecretKeepsTheTakenGrant() {
+        g.grant("a", s)
+        val taken = g.take("a")!!
+        g.settle("a", s1)
+        g.restore("a", taken)
+        assertArrayEquals(s, g.peek("a"))
+    }
+
+    @Test
+    fun settleNeverTouchesALiveGrant() {
+        g.grant("a", s)
+        g.take("a")
+        g.grant("a", s1)
+        g.settle("a", s1)
+        assertArrayEquals(s1, g.peek("a"))
+    }
+
+    @Test
     fun consumeAlsoDiscardsATakenGrant() {
         g.grant("a", s)
         val taken = g.take("a")!!

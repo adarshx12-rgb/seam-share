@@ -35,7 +35,10 @@ class SeamServer(private val self: PeerInfo, private val trust: TrustStore, priv
     /** Names given at `/pair` by senders granted "just this once", keyed by id. */
     private val onceNames = OnceNames(clock)
 
-    private val sendRoute = SendRoute(trust, once, onceNames, inbox, clock)
+    /** How long `/send` waits for the next body bytes before giving up on a silent sender. */
+    @Volatile internal var receiveIdleTimeoutMs: Long = RECEIVE_IDLE_TIMEOUT_MS
+
+    private val sendRoute = SendRoute(trust, once, onceNames, inbox, clock) { receiveIdleTimeoutMs }
 
     /** Binds an ephemeral port on [host] and returns it. Throws if already started. */
     @Synchronized
@@ -85,7 +88,9 @@ class SeamServer(private val self: PeerInfo, private val trust: TrustStore, priv
         when (decision) {
             null -> call.respond(HttpStatusCode.RequestTimeout)
             PairDecision.BLOCK -> {
-                trust.block(req.id, req.name)
+                // The id is not authenticated here: a request claiming a TRUSTED id may be an
+                // impostor, who must not get the real device blocked or renamed.
+                if (trust.get(req.id)?.status != PeerStatus.TRUSTED) trust.block(req.id, req.name)
                 once.consume(req.id) // a block beats any "just this once" given earlier
                 onceNames.drop(req.id)
                 call.answer(PairDecision.BLOCK, "")

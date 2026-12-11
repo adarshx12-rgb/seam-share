@@ -9,12 +9,11 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.cancel
 import io.ktor.utils.io.discard
 import io.ktor.utils.io.readAvailable
-import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.io.readByteArray
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.util.Base64
@@ -36,6 +35,9 @@ internal const val MAX_HEADER_TOKEN = 64
 
 /** Largest accepted difference between the sender's timestamp and this phone's clock. */
 internal const val MAX_CLOCK_SKEW_MS = 300_000L
+
+/** How long the receiver waits for more body bytes before giving up on a silent sender. */
+internal const val RECEIVE_IDLE_TIMEOUT_MS = 30_000L
 
 /** Buffer used to stream files, both when sending and receiving. */
 internal const val TRANSFER_CHUNK_BYTES = 64 * 1024
@@ -152,19 +154,28 @@ internal class SendRoute(
     private val onceNames: OnceNames,
     private val inbox: Inbox,
     private val clock: Clock,
+    /** How long to wait for the next body bytes; a sender silent for longer is cut off (400). */
+    private val idleTimeoutMs: () -> Long,
 ) {
     private val nonces = NonceMemory(clock)
 
     private companion object {
         /** After a refusal, at most this much of the rest of the body is discarded, ... */
-        const val LINGER_BYTES = 1024L * 1024
-        /** ... for at most this long, before the connection is dropped. */
+        const val LINGER_BYTES = 16L * 1024 * 1024
+        /** ... for at most this long (normally the binding limit), before the connection is dropped. */
         const val LINGER_MS = 1_000L
     }
 
     suspend fun handle(call: ApplicationCall) {
         val body = call.receiveChannel() // only a handle: nothing is read until receive()
-        val status = process(call, body)
+        val status = try {
+            process(call, body)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The inbox or a sink failed unexpectedly. receiveFile has already settled the sink.
+            HttpStatusCode.InternalServerError
+        }
         if (status == HttpStatusCode.OK) return call.respond(status)
 
         // A refusal may leave body bytes unread. The engine would drain them all (a multi-GB
@@ -202,10 +213,12 @@ internal class SendRoute(
             else -> return HttpStatusCode.Unauthorized
         }
         if (!nonces.firstUse(req.id, req.nonce)) return HttpStatusCode.Unauthorized
-        val onceName = onceNames.get(req.id)
-        val from = PeerInfo(req.id, known?.name ?: onceName?.name ?: req.id)
-        if (!viaOnce) return receive(call, body, from, req.meta)
+        if (!viaOnce) return receive(call, body, PeerInfo(req.id, known?.name ?: req.id), req.meta)
 
+        // Signed with the once secret: the sender is whoever answered that /pair, so it gets the
+        // name given there, even if the id also belongs to a trusted device.
+        val onceName = onceNames.get(req.id)
+        val from = PeerInfo(req.id, onceName?.name ?: req.id)
         // Atomic: of concurrent sends under one grant only one gets past here.
         val taken = once.take(req.id)
         if (taken == null || !taken.contentEquals(onceSecret)) {
@@ -218,6 +231,7 @@ internal class SendRoute(
                 .also { delivered = it == HttpStatusCode.OK }
         } finally {
             if (delivered) {
+                once.settle(req.id, taken) // used up: do not keep its secret until it expires
                 onceName?.let { onceNames.drop(req.id, it) }
             } else {
                 once.restore(req.id, taken) // failed or cancelled: the grant is not used up
@@ -236,13 +250,7 @@ internal class SendRoute(
     private suspend fun receiveText(call: ApplicationCall, body: ByteReadChannel, from: PeerInfo, meta: ItemMeta): HttpStatusCode {
         val declared = call.request.headers[HttpHeaders.ContentLength]?.toLongOrNull()
         if (declared != null && declared > MAX_TEXT_BYTES) return HttpStatusCode.PayloadTooLarge
-        val bytes = try {
-            body.readBuffer(MAX_TEXT_BYTES + 1L).readByteArray()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) { // the sender went away mid-body
-            return HttpStatusCode.BadRequest
-        }
+        val bytes = readAtMost(body, MAX_TEXT_BYTES + 1) ?: return HttpStatusCode.BadRequest
         if (bytes.size > MAX_TEXT_BYTES) return HttpStatusCode.PayloadTooLarge
         val text = decodeOrNull(bytes, TextBody.serializer())?.text ?: return HttpStatusCode.BadRequest
         return try {
@@ -257,51 +265,71 @@ internal class SendRoute(
 
     /**
      * Streams exactly `meta.size` bytes into a sink from [Inbox.openFile]. The sink is committed
-     * only on success and aborted on every other path, including cancellation and disconnects;
-     * [Inbox.failed] is called whenever the file was not delivered.
+     * only on success and aborted on every other path, including cancellation, disconnects, a
+     * silent sender and a failed commit; [Inbox.failed] is called whenever the file was not
+     * delivered. Unexpected (non-I/O) exceptions propagate once the sink is settled.
      */
     private suspend fun receiveFile(body: ByteReadChannel, from: PeerInfo, meta: ItemMeta): HttpStatusCode =
         withContext(Dispatchers.IO) {
             val sink = try {
                 inbox.openFile(from, meta)
-            } catch (_: IOException) {
+            } catch (e: Exception) {
                 inbox.failed(from, meta)
-                return@withContext HttpStatusCode.InsufficientStorage
+                if (e is IOException) return@withContext HttpStatusCode.InsufficientStorage
+                throw e
             }
-            var commitCalled = false
-            var committed = false
+            var delivered = false
             try {
-                val problem = copyBody(body, sink.out, meta.size)
-                if (problem != null) return@withContext problem
-                commitCalled = true
-                sink.commit()
-                committed = true
+                copyBody(body, sink.out, meta.size)?.let { return@withContext it }
+                try {
+                    sink.commit()
+                } catch (_: IOException) {
+                    return@withContext HttpStatusCode.InsufficientStorage // the finally aborts it
+                }
+                delivered = true
                 HttpStatusCode.OK
-            } catch (_: IOException) { // only commit() gets here; copyBody maps its own I/O errors
-                HttpStatusCode.InsufficientStorage
             } finally {
-                if (!committed) {
-                    if (!commitCalled) abortQuietly(sink)
+                if (!delivered) {
+                    abortQuietly(sink) // also after a failed commit, so no partial file is left
                     inbox.failed(from, meta)
                 }
             }
         }
 
+    /** Reads until the end of [body] or [limit] bytes; null if the sender stalls or goes away. */
+    private suspend fun readAtMost(body: ByteReadChannel, limit: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(TRANSFER_CHUNK_BYTES)
+        while (out.size() < limit) {
+            val n = readIdleBounded(body, buf, minOf(buf.size, limit - out.size())) ?: return null
+            if (n < 0) break
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * One read of up to [len] bytes; -1 at the end of the body, null if nothing arrived within
+     * the idle timeout or the sender went away. Cancellation of the handler propagates.
+     */
+    private suspend fun readIdleBounded(from: ByteReadChannel, buf: ByteArray, len: Int): Int? =
+        try {
+            withTimeoutOrNull(idleTimeoutMs()) { from.readAvailable(buf, 0, len) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+
     /**
      * Copies [from] to [to], expecting exactly [size] bytes. Returns null on success (flushed),
-     * 400 if the body is shorter or longer or the sender went away, 507 if writing failed.
+     * 400 if the body is shorter or longer or the sender stalled or went away, 507 if writing failed.
      */
     private suspend fun copyBody(from: ByteReadChannel, to: OutputStream, size: Long): HttpStatusCode? {
         val buf = ByteArray(TRANSFER_CHUNK_BYTES)
         var total = 0L
         while (true) {
-            val n = try {
-                from.readAvailable(buf, 0, buf.size)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                return HttpStatusCode.BadRequest
-            }
+            val n = readIdleBounded(from, buf, buf.size) ?: return HttpStatusCode.BadRequest
             if (n < 0) break
             if (n > size - total) return HttpStatusCode.BadRequest
             try {
