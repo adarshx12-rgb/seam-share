@@ -9,14 +9,30 @@ package dev.seamshare.net
  * [failed] (also on its timeout), schedules any [Retry] it gets back and hands it to [retry]
  * when due, and calls [next] again after every report.
  */
-internal class ResolveQueue<T>(private val maxAttempts: Int = 3) {
-    /** One resolve in flight. Reports for an attempt that is no longer [active] are ignored. */
-    class Attempt<T>(val name: String, val payload: T, val tries: Int, internal val lossesAtStart: Int)
+internal class ResolveQueue<T>(private val maxErrors: Int = 3) {
+    /** Why a resolve did not succeed. */
+    enum class Failure {
+        /** NSD was busy with another resolve: never counts toward the limit. */
+        ALREADY_ACTIVE,
+
+        /** No callback in time: always retried, never counts toward the limit. */
+        TIMEOUT,
+
+        /** Any other failure: retried until [maxErrors] of them. */
+        ERROR,
+    }
+
+    /**
+     * One resolve in flight. [tries] is how many earlier attempts failed for any reason (it sets
+     * the back-off); [errors] how many of them were [Failure.ERROR]. Reports for an attempt that
+     * is no longer [active] are ignored.
+     */
+    class Attempt<T>(val name: String, val payload: T, val tries: Int, val errors: Int, internal val lossesAtStart: Int)
 
     /** Queue [name] again after [delayMs]. */
-    class Retry<T>(val name: String, val payload: T, val tries: Int, val delayMs: Long, internal val lossesAtStart: Int)
+    class Retry<T>(val name: String, val payload: T, val tries: Int, val errors: Int, val delayMs: Long, internal val lossesAtStart: Int)
 
-    private class Waiting<T>(val name: String, val payload: T, val tries: Int)
+    private class Waiting<T>(val name: String, val payload: T, val tries: Int, val errors: Int)
 
     private val waiting = ArrayDeque<Waiting<T>>()
 
@@ -29,7 +45,7 @@ internal class ResolveQueue<T>(private val maxAttempts: Int = 3) {
     /** The browse reported [name]: (re)queue it with a fresh attempt count. */
     fun found(name: String, payload: T) {
         waiting.removeAll { it.name == name }
-        waiting.addLast(Waiting(name, payload, 0))
+        waiting.addLast(Waiting(name, payload, 0, 0))
     }
 
     /** The browse lost [name]: drop it from the queue; a result or retry already under way is discarded. */
@@ -42,7 +58,7 @@ internal class ResolveQueue<T>(private val maxAttempts: Int = 3) {
     fun next(): Attempt<T>? {
         if (active != null) return null
         val w = waiting.removeFirstOrNull() ?: return null
-        return Attempt(w.name, w.payload, w.tries, lossesOf(w.name)).also { active = it }
+        return Attempt(w.name, w.payload, w.tries, w.errors, lossesOf(w.name)).also { active = it }
     }
 
     /** [attempt] resolved. Frees the slot; true if the result may be used (current, and not lost meanwhile). */
@@ -54,24 +70,25 @@ internal class ResolveQueue<T>(private val maxAttempts: Int = 3) {
 
     /**
      * [attempt] failed or timed out. Frees the slot. Returns when to try again: always after
-     * `FAILURE_ALREADY_ACTIVE` ([alreadyActive]), otherwise until [maxAttempts] attempts were
-     * made. Null to give up (a later browse event queues it again), for a stale attempt, or when
-     * the service was lost meanwhile.
+     * [Failure.ALREADY_ACTIVE] or [Failure.TIMEOUT], and after [Failure.ERROR] until [maxErrors]
+     * of those were seen. Null to give up (a later browse event queues it again), for a stale
+     * attempt, or when the service was lost meanwhile.
      */
-    fun failed(attempt: Attempt<T>, alreadyActive: Boolean): Retry<T>? {
+    fun failed(attempt: Attempt<T>, why: Failure): Retry<T>? {
         if (active !== attempt) return null
         active = null
         if (lossesOf(attempt.name) != attempt.lossesAtStart) return null
         val tries = attempt.tries + 1
-        if (!alreadyActive && tries >= maxAttempts) return null
-        return Retry(attempt.name, attempt.payload, tries, backoffMs(tries), attempt.lossesAtStart)
+        val errors = attempt.errors + if (why == Failure.ERROR) 1 else 0
+        if (errors >= maxErrors) return null
+        return Retry(attempt.name, attempt.payload, tries, errors, backoffMs(tries), attempt.lossesAtStart)
     }
 
     /** A retry is due: queue it, unless the service was lost since or is already queued or resolving. */
     fun retry(r: Retry<T>) {
         if (lossesOf(r.name) != r.lossesAtStart) return
         if (active?.name == r.name || waiting.any { it.name == r.name }) return
-        waiting.addLast(Waiting(r.name, r.payload, r.tries))
+        waiting.addLast(Waiting(r.name, r.payload, r.tries, r.errors))
     }
 
     private fun lossesOf(name: String) = losses[name] ?: 0

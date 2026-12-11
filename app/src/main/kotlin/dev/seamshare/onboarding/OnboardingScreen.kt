@@ -65,6 +65,7 @@ import dev.seamshare.core.Kind
 import dev.seamshare.core.PairResult
 import dev.seamshare.core.Peer
 import dev.seamshare.core.PeerStatus
+import dev.seamshare.core.SeamClient
 import dev.seamshare.core.SendResult
 import dev.seamshare.data.MAX_DEVICE_NAME
 import dev.seamshare.net.NearbyDevice
@@ -250,8 +251,11 @@ private fun TestItemsButton(graph: AppGraph, target: NearbyDevice?) {
                 running = true
                 results = listOf("Sending to ${displayName(to.name)}…")
                 scope.launch {
-                    results = withContext(Dispatchers.IO) { sendTestItems(graph, to) }
-                    running = false
+                    try {
+                        results = withContext(Dispatchers.IO) { graph.withClient { sendTestItems(it, to) } }
+                    } finally {
+                        running = false
+                    }
                 }
             }
         },
@@ -259,9 +263,8 @@ private fun TestItemsButton(graph: AppGraph, target: NearbyDevice?) {
     results.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
 }
 
-/** TEMPORARY (removed in Task 11). Uses [AppGraph.client], which blocks: call it off the main thread. */
-private suspend fun sendTestItems(graph: AppGraph, target: NearbyDevice): List<String> {
-    val client = graph.client
+/** TEMPORARY (removed in Task 11). */
+private suspend fun sendTestItems(client: SeamClient, target: NearbyDevice): List<String> {
     val secret = when (val r = client.pair(target.endpoint)) {
         is PairResult.Allowed -> r.secret
         else -> return listOf("Pair: ${r::class.simpleName}")

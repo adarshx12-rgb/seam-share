@@ -194,10 +194,13 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
     private fun copyToClipboard(item: ShelfItem) {
         val text = item.text ?: return
         try {
-            val clip = if (item.kind == Kind.LINK) {
+            // A peer-supplied link is attached as a URI only when it is a web address: a file: URI
+            // makes setPrimaryClip throw, and a content: URI could hand the pasting app a grant.
+            val web = if (item.kind == Kind.LINK) webUriOf(text) else null
+            val clip = if (web != null) {
                 ClipData(
                     ClipDescription(CLIP_LABEL, arrayOf(ClipDescription.MIMETYPE_TEXT_PLAIN, ClipDescription.MIMETYPE_TEXT_URILIST)),
-                    ClipData.Item(text, null, Uri.parse(text)),
+                    ClipData.Item(text, null, web),
                 )
             } else {
                 ClipData.newPlainText(CLIP_LABEL, text)
@@ -236,15 +239,35 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
             }
             if (published != 1) throw IOException("cannot publish the saved file")
             committed = true
+            val (savedName, savedSize) = savedNameAndSize(uri) ?: (name to counting.count)
             enqueue(
                 ShelfItem(
                     rowId = 0, direction = Direction.RECEIVED, peerId = from.id, peerName = from.name, kind = meta.kind,
-                    name = name, size = counting.count, mime = mime, text = null, uri = uri.toString(),
+                    name = savedName, size = savedSize, mime = mime, text = null, uri = uri.toString(),
                     state = ShelfState.OK, atMs = clock.nowMs(),
                 ),
             )
             return uri.toString()
         }
+
+        /**
+         * The name MediaStore actually stored (it may add ` (1)` or an extension) and the size it
+         * reports; the size falls back to the bytes counted. Null if the row cannot be read.
+         */
+        private fun savedNameAndSize(uri: Uri): Pair<String, Long>? =
+            try {
+                resolver.query(uri, arrayOf(MediaColumns.DISPLAY_NAME, MediaColumns.SIZE), null, null, null)?.use { c ->
+                    if (!c.moveToFirst()) return@use null
+                    val stored = c.getColumnIndex(MediaColumns.DISPLAY_NAME).takeIf { it >= 0 && !c.isNull(it) }
+                        ?.let(c::getString)?.takeIf { it.isNotBlank() } ?: return@use null
+                    val size = c.getColumnIndex(MediaColumns.SIZE).takeIf { it >= 0 && !c.isNull(it) }
+                        ?.let(c::getLong)?.takeIf { it >= 0 } ?: counting.count
+                    stored to size
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "cannot read back the saved file's name", e)
+                null
+            }
 
         @Synchronized
         override fun abort() {

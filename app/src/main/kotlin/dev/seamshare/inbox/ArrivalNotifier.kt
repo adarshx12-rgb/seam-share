@@ -54,14 +54,24 @@ class ArrivalNotifier(context: Context) {
         val pending = PendingIntent.getActivity(
             context, id, tap, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val title = "From ${displayName(item.peerName)}"
+        // On a locked screen only the sender shows: never the received text or the file name.
+        val public = Notification.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_seam)
+            .setContentTitle(title)
+            .setWhen(item.atMs)
+            .setShowWhen(true)
+            .build()
         val notification = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_seam)
-            .setContentTitle("From ${displayName(item.peerName)}")
+            .setContentTitle(title)
             .setContentText(summary(item))
             .setContentIntent(pending)
             .setAutoCancel(true)
             .setWhen(item.atMs)
             .setShowWhen(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(public)
             .build()
         manager.notify(id, notification)
     }
@@ -108,9 +118,7 @@ fun openIntentFor(item: ShelfItem): Intent? {
     return when (item.kind) {
         Kind.TEXT -> null
         Kind.LINK -> {
-            val uri = item.text?.trim()?.let(Uri::parse) ?: return null
-            val web = uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrEmpty()
-            if (!web) return null
+            val uri = webUriOf(item.text) ?: return null
             Intent(Intent.ACTION_VIEW, uri)
                 .addCategory(Intent.CATEGORY_BROWSABLE)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -122,4 +130,14 @@ fun openIntentFor(item: ShelfItem): Intent? {
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
+}
+
+/**
+ * [text] (trimmed) as a web address: an `http` or `https` URI with a host, else null. Received
+ * links are peer-supplied, so this is the only shape ever opened or attached to a clip as a URI.
+ */
+fun webUriOf(text: String?): Uri? {
+    val uri = text?.trim()?.takeIf { it.isNotEmpty() }?.let(Uri::parse) ?: return null
+    val web = uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrEmpty()
+    return uri.takeIf { web }
 }

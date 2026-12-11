@@ -8,7 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ResolveQueueTest {
-    private val q = ResolveQueue<String>(maxAttempts = 3)
+    private val q = ResolveQueue<String>(maxErrors = 3)
 
     @Test
     fun resolvesOneAtATimeInOrder() {
@@ -35,7 +35,7 @@ class ResolveQueueTest {
         q.found("a", "A")
         var attempt = q.next()!!
         repeat(10) {
-            val retry = q.failed(attempt, alreadyActive = true)
+            val retry = q.failed(attempt, ResolveQueue.Failure.ALREADY_ACTIVE)
             assertNotNull(retry)
             assertTrue(retry!!.delayMs in 1..ResolveQueue.MAX_BACKOFF_MS)
             assertNull(q.next()) // nothing waiting until the retry is due
@@ -45,13 +45,13 @@ class ResolveQueueTest {
     }
 
     @Test
-    fun otherFailuresAreRetriedAFewTimesThenDropped() {
+    fun errorsAreRetriedAFewTimesThenDropped() {
         q.found("a", "A")
         q.found("b", "B")
         var attempt = q.next()!!
         val delays = ArrayList<Long>()
         while (true) {
-            val retry = q.failed(attempt, alreadyActive = false) ?: break
+            val retry = q.failed(attempt, ResolveQueue.Failure.ERROR) ?: break
             delays += retry.delayMs
             q.retry(retry)
             // The queue keeps draining: b is next while a waits behind it.
@@ -76,7 +76,7 @@ class ResolveQueueTest {
         q.found("a", "A")
         q.found("b", "B")
         val a = q.next()!!
-        q.failed(a, alreadyActive = false)
+        q.failed(a, ResolveQueue.Failure.ERROR)
         assertEquals("b", q.next()!!.name)
     }
 
@@ -84,10 +84,10 @@ class ResolveQueueTest {
     fun aTimeoutFreesTheSlotAndALateCallbackIsIgnored() {
         q.found("a", "A")
         val a = q.next()!!
-        val retry = q.failed(a, alreadyActive = false) // the timeout
+        val retry = q.failed(a, ResolveQueue.Failure.TIMEOUT) // the timeout
         assertNotNull(retry)
         assertFalse(q.succeeded(a)) // the late answer of the timed-out attempt
-        assertNull(q.failed(a, alreadyActive = false))
+        assertNull(q.failed(a, ResolveQueue.Failure.TIMEOUT))
         q.retry(retry!!)
         assertEquals(1, q.next()!!.tries)
     }
@@ -114,7 +114,7 @@ class ResolveQueueTest {
     @Test
     fun aRetryForALostServiceIsDropped() {
         q.found("a", "A")
-        val retry = q.failed(q.next()!!, alreadyActive = true)!!
+        val retry = q.failed(q.next()!!, ResolveQueue.Failure.ALREADY_ACTIVE)!!
         q.lost("a")
         q.retry(retry)
         assertNull(q.next())
@@ -125,7 +125,7 @@ class ResolveQueueTest {
         q.found("a", "A")
         val a = q.next()!!
         q.lost("a")
-        assertNull(q.failed(a, alreadyActive = true))
+        assertNull(q.failed(a, ResolveQueue.Failure.ALREADY_ACTIVE))
         assertNull(q.next())
     }
 
@@ -135,5 +135,55 @@ class ResolveQueueTest {
         q.found("b", "B")
         q.lost("a")
         assertEquals("b", q.next()!!.name)
+    }
+
+    @Test
+    fun alreadyActiveNeverCountsTowardTheLimit() {
+        q.found("a", "A")
+        var attempt = q.next()!!
+        repeat(5) {
+            q.retry(q.failed(attempt, ResolveQueue.Failure.ALREADY_ACTIVE)!!)
+            attempt = q.next()!!
+        }
+        // Still two errors to go before the third drops it.
+        q.retry(q.failed(attempt, ResolveQueue.Failure.ERROR)!!)
+        attempt = q.next()!!
+        q.retry(q.failed(attempt, ResolveQueue.Failure.ERROR)!!)
+        attempt = q.next()!!
+        assertEquals(2, attempt.errors)
+        assertNull(q.failed(attempt, ResolveQueue.Failure.ERROR))
+    }
+
+    @Test
+    fun aTimeoutIsAlwaysRetriedWithABoundedBackOff() {
+        q.found("a", "A")
+        var attempt = q.next()!!
+        val delays = ArrayList<Long>()
+        repeat(10) {
+            val retry = q.failed(attempt, ResolveQueue.Failure.TIMEOUT)
+            assertNotNull("timeout ${it + 1} dropped the service", retry)
+            delays += retry!!.delayMs
+            q.retry(retry)
+            attempt = q.next()!!
+        }
+        assertEquals(0, attempt.errors)
+        assertEquals(10, attempt.tries)
+        assertTrue(delays.zipWithNext().all { (a, b) -> a <= b })
+        assertEquals(ResolveQueue.MAX_BACKOFF_MS, delays.last())
+    }
+
+    @Test
+    fun timeoutsDoNotUseUpTheErrorLimit() {
+        q.found("a", "A")
+        var attempt = q.next()!!
+        q.retry(q.failed(attempt, ResolveQueue.Failure.ERROR)!!)
+        attempt = q.next()!!
+        repeat(3) {
+            q.retry(q.failed(attempt, ResolveQueue.Failure.TIMEOUT)!!)
+            attempt = q.next()!!
+        }
+        q.retry(q.failed(attempt, ResolveQueue.Failure.ERROR)!!) // the second error: still retried
+        attempt = q.next()!!
+        assertNull(q.failed(attempt, ResolveQueue.Failure.ERROR)) // the third
     }
 }

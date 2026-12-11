@@ -293,7 +293,8 @@ class Discovery(context: Context, private val selfId: String) {
                     override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                         synchronized(this@Discovery) {
                             if (!active) return
-                            retryLater(resolves.failed(attempt, errorCode == NsdManager.FAILURE_ALREADY_ACTIVE))
+                            val why = if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE) ResolveQueue.Failure.ALREADY_ACTIVE else ResolveQueue.Failure.ERROR
+                            retryLater(resolves.failed(attempt, why))
                             resolveNext()
                         }
                     }
@@ -304,17 +305,17 @@ class Discovery(context: Context, private val selfId: String) {
                     return
                 } catch (e: RuntimeException) {
                     Log.w(TAG, "resolve refused", e)
-                    retryLater(resolves.failed(attempt, alreadyActive = false))
+                    retryLater(resolves.failed(attempt, ResolveQueue.Failure.ERROR))
                 }
             }
         }
 
-        /** A resolve that never called back: free the slot and try it again later. */
+        /** A resolve that never called back: free the slot and try it again later (always, with back-off). */
         private fun timedOut(attempt: ResolveQueue.Attempt<NsdServiceInfo>) {
             synchronized(this@Discovery) {
                 if (!active || resolves.active !== attempt) return
                 Log.w(TAG, "resolve timed out")
-                retryLater(resolves.failed(attempt, alreadyActive = false))
+                retryLater(resolves.failed(attempt, ResolveQueue.Failure.TIMEOUT))
                 resolveNext()
             }
         }

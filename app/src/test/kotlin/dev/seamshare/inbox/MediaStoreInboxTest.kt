@@ -2,7 +2,15 @@ package dev.seamshare.inbox
 
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.ContentProvider
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import androidx.test.core.app.ApplicationProvider
 import dev.seamshare.core.Clock
 import dev.seamshare.core.ItemMeta
@@ -20,10 +28,15 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import java.io.File
+import java.nio.file.Files
 
 @RunWith(RobolectricTestRunner::class)
 class MediaStoreInboxTest {
@@ -78,6 +91,45 @@ class MediaStoreInboxTest {
     }
 
     @Test
+    fun aLinkThatIsNotAWebAddressIsCopiedAsPlainTextWithoutAUri() = runBlocking {
+        val hostile = listOf(
+            "file:///data/data/dev.seamshare/databases/seamshare.db",
+            "content://dev.seamshare.provider/secret",
+            "javascript:alert(1)",
+            "https:///no-host",
+        )
+        hostile.forEachIndexed { i, link ->
+            inbox.text(peer, ItemMeta(Kind.LINK, "link", link.length.toLong(), "text/plain"), link)
+            assertEquals(Kind.LINK, rows(i + 1).first().kind)
+            val clip = clip()
+            assertNull(link, clip.getItemAt(0).uri)
+            assertEquals(link, clip.getItemAt(0).text.toString())
+            assertFalse(link, clip.description.hasMimeType(ClipDescription.MIMETYPE_TEXT_URILIST))
+        }
+    }
+
+    @Test
+    fun aWebLinkIsAttachedAsAUri() = runBlocking {
+        inbox.text(peer, ItemMeta(Kind.LINK, "link", 19, "text/plain"), "https://example.com")
+        rows(1)
+        assertEquals(Uri.parse("https://example.com"), clip().getItemAt(0).uri)
+    }
+
+    @Test
+    fun theShelfRowUsesTheNameAndSizeMediaStoreStored() = runBlocking {
+        Robolectric.setupContentProvider(FakeMediaStore::class.java, MediaStore.AUTHORITY)
+        val meta = ItemMeta(Kind.IMAGE, "../photo.jpg", 3, "image/jpeg")
+        for (i in 0 until 2) {
+            val sink = inbox.openFile(peer, meta)
+            sink.out.write(byteArrayOf(1, 2, 3))
+            sink.commit()
+        }
+        val names = rows(2).map { it.name }
+        assertEquals(listOf("photo (1).jpg", "photo.jpg"), names) // newest first
+        assertTrue(rows(2).all { it.size == 3L })
+    }
+
+    @Test
     fun failedAddsAFailedRowAndDoesNotEmit() = runBlocking {
         val emitted = mutableListOf<ShelfItem>()
         val watcher = async(start = CoroutineStart.UNDISPATCHED) { inbox.arrivals.collect { emitted += it } }
@@ -105,4 +157,50 @@ class MediaStoreInboxTest {
         val names = rows(4).map { it.text ?: it.name }
         assertEquals(listOf("four.bin", "three", "two.bin", "one.bin"), names)
     }
+}
+
+/**
+ * Just enough of MediaStore for [MediaStoreInbox.openFile]: rows in memory, files in a temp
+ * directory, and a second file of the same name stored as `name (1).ext`, as MediaStore does.
+ */
+class FakeMediaStore : ContentProvider() {
+    private class Row(val name: String, val file: File)
+
+    private val rows = HashMap<Long, Row>()
+    private var nextId = 1L
+    private val dir by lazy { Files.createTempDirectory("media").toFile() }
+
+    override fun onCreate() = true
+
+    override fun insert(uri: Uri, values: ContentValues?): Uri {
+        val wanted = values!!.getAsString(MediaStore.MediaColumns.DISPLAY_NAME)
+        var name = wanted
+        var n = 1
+        while (rows.values.any { it.name == name }) {
+            name = wanted.substringBeforeLast('.') + " (${n++})." + wanted.substringAfterLast('.')
+        }
+        val id = nextId++
+        rows[id] = Row(name, File(dir, "$id"))
+        return ContentUris.withAppendedId(uri, id)
+    }
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
+        ParcelFileDescriptor.open(
+            rows.getValue(ContentUris.parseId(uri)).file,
+            ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE,
+        )
+
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?) =
+        if (ContentUris.parseId(uri) in rows) 1 else 0
+
+    override fun query(uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, sort: String?): Cursor {
+        val row = rows.getValue(ContentUris.parseId(uri))
+        val cols = arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE)
+        return MatrixCursor(cols).apply { addRow(arrayOf<Any>(row.name, row.file.length())) }
+    }
+
+    override fun delete(uri: Uri, selection: String?, args: Array<out String>?) =
+        if (rows.remove(ContentUris.parseId(uri)) != null) 1 else 0
+
+    override fun getType(uri: Uri): String? = null
 }
