@@ -1,0 +1,322 @@
+package dev.seamshare.inbox
+
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.ContentResolver
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.MediaStore.MediaColumns
+import android.util.Log
+import android.webkit.MimeTypeMap
+import dev.seamshare.core.Clock
+import dev.seamshare.core.FileSink
+import dev.seamshare.core.Inbox
+import dev.seamshare.core.ItemMeta
+import dev.seamshare.core.Kind
+import dev.seamshare.core.PeerInfo
+import dev.seamshare.core.sanitizeFileName
+import dev.seamshare.data.Direction
+import dev.seamshare.data.ShelfItem
+import dev.seamshare.data.ShelfRepository
+import dev.seamshare.data.ShelfState
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
+import java.io.FilterOutputStream
+import java.io.IOException
+import java.io.OutputStream
+
+/**
+ * Where received items go: files are saved through MediaStore under `SeamShare` folders, every
+ * item gets a Shelf row, and text and links are copied to the clipboard. Created once per process.
+ *
+ * Shelf rows are written by one coroutine, in the order the items arrived, from a queue that
+ * never drops; the server's threads only enqueue. [text] waits for its row; [FileSink.commit] and
+ * [failed] do not.
+ */
+class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, private val clock: Clock) : Inbox {
+    private val context = context.applicationContext
+    private val resolver: ContentResolver = this.context.contentResolver
+
+    private val arrivalsOut = MutableSharedFlow<ShelfItem>(
+        extraBufferCapacity = ARRIVALS_BUFFER,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    /** One emission per item received OK, after its Shelf row is stored (with its row id). */
+    val arrivals: SharedFlow<ShelfItem> = arrivalsOut.asSharedFlow()
+
+    private class Record(val item: ShelfItem, val copy: Boolean, val done: CompletableDeferred<Unit>?)
+
+    private val records = Channel<Record>(Channel.UNLIMITED)
+
+    init {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            for (r in records) store(r)
+        }
+    }
+
+    override suspend fun text(from: PeerInfo, meta: ItemMeta, text: String) {
+        val item = ShelfItem(
+            rowId = 0, direction = Direction.RECEIVED, peerId = from.id, peerName = from.name, kind = meta.kind,
+            name = sanitizeFileName(meta.name), size = text.toByteArray(Charsets.UTF_8).size.toLong(),
+            mime = ClipDescription.MIMETYPE_TEXT_PLAIN, text = text, uri = null, state = ShelfState.OK,
+            atMs = clock.nowMs(),
+        )
+        val done = CompletableDeferred<Unit>()
+        records.trySend(Record(item, copy = true, done))
+        done.await()
+    }
+
+    /** Inserts a pending MediaStore row; throws [IOException] when it or its stream cannot be created. */
+    override fun openFile(from: PeerInfo, meta: ItemMeta): FileSink {
+        val name = sanitizeFileName(meta.name)
+        val mime = chooseMime(meta.mime, name)
+        val primary = folderFor(mime)
+        val uri = insertPending(primary, name, mime)
+            ?: primary.takeIf { it != Folder.DOWNLOAD }?.let { insertPending(Folder.DOWNLOAD, name, mime) }
+            ?: throw IOException("MediaStore refused the file")
+        val stream = try {
+            resolver.openOutputStream(uri, "w")
+        } catch (e: Exception) { // FileNotFoundException, SecurityException, IllegalStateException
+            null.also { Log.w(TAG, "cannot open the saved file", e) }
+        }
+        if (stream == null) {
+            deleteQuietly(uri)
+            throw IOException("cannot write the saved file")
+        }
+        return Sink(from, meta, name, mime, uri, stream)
+    }
+
+    override fun failed(from: PeerInfo, meta: ItemMeta) {
+        val name = sanitizeFileName(meta.name)
+        val mime = if (meta.kind == Kind.TEXT || meta.kind == Kind.LINK) ClipDescription.MIMETYPE_TEXT_PLAIN else chooseMime(meta.mime, name)
+        enqueue(
+            ShelfItem(
+                rowId = 0, direction = Direction.RECEIVED, peerId = from.id, peerName = from.name, kind = meta.kind,
+                name = name, size = meta.size, mime = mime, text = null, uri = null, state = ShelfState.FAILED,
+                atMs = clock.nowMs(),
+            ),
+        )
+    }
+
+    /**
+     * Deletes this app's pending rows in the SeamShare folders that are older than an hour: files
+     * whose transfer was cut short by a crash. Pending rows are visible only to the app that made
+     * them. Does disk I/O: call it off the main thread.
+     */
+    fun deleteStalePending() {
+        val cutoffSec = (clock.nowMs() - STALE_PENDING_MS) / 1000
+        for (folder in Folder.entries) {
+            try {
+                val collection = folder.collection()
+                val selection = "${MediaColumns.IS_PENDING} = 1 AND ${MediaColumns.RELATIVE_PATH} = ? AND ${MediaColumns.DATE_ADDED} < ?"
+                val args = arrayOf(folder.relativePath, cutoffSec.toString())
+                val ids = ArrayList<Long>()
+                queryPending(collection, selection, args)?.use { c -> while (c.moveToNext()) ids += c.getLong(0) }
+                ids.forEach { deleteQuietly(ContentUris.withAppendedId(collection, it)) }
+                if (ids.isNotEmpty()) Log.i(TAG, "deleted ${ids.size} unfinished file(s) in ${folder.relativePath}")
+            } catch (e: Exception) {
+                Log.w(TAG, "cannot clean ${folder.relativePath}", e)
+            }
+        }
+    }
+
+    private fun queryPending(collection: Uri, selection: String, args: Array<String>) =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val query = Bundle().apply {
+                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
+                putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+            }
+            resolver.query(collection, arrayOf(MediaColumns._ID), query, null)
+        } else {
+            @Suppress("DEPRECATION") // the only way to see pending rows on Android 10
+            resolver.query(MediaStore.setIncludePending(collection), arrayOf(MediaColumns._ID), selection, args, null)
+        }
+
+    /** A new pending row in [folder], or null if MediaStore refuses it there. */
+    private fun insertPending(folder: Folder, name: String, mime: String): Uri? {
+        val values = ContentValues().apply {
+            put(MediaColumns.DISPLAY_NAME, name)
+            put(MediaColumns.MIME_TYPE, mime)
+            put(MediaColumns.RELATIVE_PATH, folder.relativePath)
+            put(MediaColumns.IS_PENDING, 1)
+        }
+        return try {
+            resolver.insert(folder.collection(), values)
+        } catch (e: Exception) { // IllegalArgumentException for a type the collection does not take
+            Log.w(TAG, "MediaStore refused a $mime file in ${folder.relativePath}", e)
+            null
+        }
+    }
+
+    private fun deleteQuietly(uri: Uri) {
+        try {
+            resolver.delete(uri, null, null)
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot delete an unfinished file", e)
+        }
+    }
+
+    private fun enqueue(item: ShelfItem) {
+        records.trySend(Record(item, copy = false, done = null)) // an unlimited channel: never refused
+    }
+
+    /** Runs on the writer coroutine, one record at a time. */
+    private suspend fun store(r: Record) {
+        try {
+            val stored = r.item.copy(rowId = shelf.add(r.item))
+            if (r.copy) copyToClipboard(stored)
+            if (stored.state == ShelfState.OK) arrivalsOut.tryEmit(stored) // never refused: drops the oldest
+            r.done?.complete(Unit)
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot record a received item", e)
+            r.done?.completeExceptionally(e)
+        }
+    }
+
+    /** Some phones refuse clipboard writes from the background; the item is still on the Shelf. */
+    private fun copyToClipboard(item: ShelfItem) {
+        val text = item.text ?: return
+        try {
+            val clip = if (item.kind == Kind.LINK) {
+                ClipData(
+                    ClipDescription(CLIP_LABEL, arrayOf(ClipDescription.MIMETYPE_TEXT_PLAIN, ClipDescription.MIMETYPE_TEXT_URILIST)),
+                    ClipData.Item(text, null, Uri.parse(text)),
+                )
+            } else {
+                ClipData.newPlainText(CLIP_LABEL, text)
+            }
+            context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+        } catch (e: Exception) {
+            Log.w(TAG, "the clipboard refused the item", e)
+        }
+    }
+
+    /**
+     * One incoming file: a pending MediaStore row. Ends in exactly one of commit or abort; abort
+     * is safe after a failed commit and when repeated, and does nothing after a successful commit.
+     */
+    private inner class Sink(
+        private val from: PeerInfo,
+        private val meta: ItemMeta,
+        private val name: String,
+        private val mime: String,
+        private val uri: Uri,
+        stream: OutputStream,
+    ) : FileSink {
+        private val counting = CountingOutputStream(stream)
+        override val out: OutputStream get() = counting
+        private var committed = false
+        private var aborted = false
+
+        @Synchronized
+        override fun commit(): String {
+            check(!committed && !aborted) { "sink already settled" }
+            counting.close() // IOException: the server aborts
+            val published = try {
+                resolver.update(uri, ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }, null, null)
+            } catch (e: Exception) {
+                throw IOException("cannot publish the saved file", e)
+            }
+            if (published != 1) throw IOException("cannot publish the saved file")
+            committed = true
+            enqueue(
+                ShelfItem(
+                    rowId = 0, direction = Direction.RECEIVED, peerId = from.id, peerName = from.name, kind = meta.kind,
+                    name = name, size = counting.count, mime = mime, text = null, uri = uri.toString(),
+                    state = ShelfState.OK, atMs = clock.nowMs(),
+                ),
+            )
+            return uri.toString()
+        }
+
+        @Synchronized
+        override fun abort() {
+            if (committed || aborted) return
+            aborted = true
+            try {
+                counting.close()
+            } catch (_: IOException) {
+                // The row is deleted anyway.
+            }
+            deleteQuietly(uri)
+        }
+    }
+
+    private companion object {
+        const val TAG = "SeamInbox"
+        const val CLIP_LABEL = "SeamShare"
+        const val ARRIVALS_BUFFER = 64
+        const val STALE_PENDING_MS = 60 * 60 * 1000L
+    }
+}
+
+/** Counts the bytes written through it; writes arrays in one call, not byte by byte. */
+private class CountingOutputStream(out: OutputStream) : FilterOutputStream(out) {
+    var count = 0L
+        private set
+
+    override fun write(b: Int) {
+        out.write(b)
+        count++
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        out.write(b, off, len)
+        count += len
+    }
+}
+
+/** A SeamShare folder in shared storage, and the MediaStore collection that holds it. */
+internal enum class Folder(val relativePath: String) {
+    PICTURES("${Environment.DIRECTORY_PICTURES}/SeamShare/"),
+    MOVIES("${Environment.DIRECTORY_MOVIES}/SeamShare/"),
+    DOWNLOAD("${Environment.DIRECTORY_DOWNLOADS}/SeamShare/"),
+    ;
+
+    fun collection(): Uri = when (this) {
+        PICTURES -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        MOVIES -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        DOWNLOAD -> MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    }
+}
+
+/** Images go to Pictures, videos to Movies, everything else to Download. */
+internal fun folderFor(mime: String): Folder = when {
+    mime.startsWith("image/") -> Folder.PICTURES
+    mime.startsWith("video/") -> Folder.MOVIES
+    else -> Folder.DOWNLOAD
+}
+
+/** `type/subtype` with RFC 6838 restricted-name characters, compared without case. */
+private val MIME = Regex("[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}")
+
+/**
+ * The type to save a file as: the sender's [declared] type (parameters dropped) if it is a valid
+ * media type, else a guess from [fileName]'s extension, else `application/octet-stream`.
+ */
+internal fun chooseMime(declared: String, fileName: String, guess: (String) -> String? = ::mimeFromExtension): String {
+    val bare = declared.substringBefore(';').trim().lowercase()
+    if (MIME.matches(bare)) return bare
+    val ext = fileName.substringAfterLast('.', "").lowercase()
+    val guessed = ext.takeIf { it.isNotEmpty() }?.let(guess)?.lowercase()
+    return guessed?.takeIf { MIME.matches(it) } ?: "application/octet-stream"
+}
+
+private fun mimeFromExtension(ext: String): String? = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)

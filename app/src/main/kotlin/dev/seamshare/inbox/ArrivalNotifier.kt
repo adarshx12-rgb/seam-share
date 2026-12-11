@@ -1,0 +1,125 @@
+package dev.seamshare.inbox
+
+import android.Manifest
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ContentResolver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.util.Log
+import dev.seamshare.R
+import dev.seamshare.core.Kind
+import dev.seamshare.data.ShelfItem
+import dev.seamshare.data.ShelfState
+import dev.seamshare.onboarding.MainActivity
+import dev.seamshare.ui.displayName
+
+/**
+ * Notifies about received items while nobody is looking at the phone: one notification per item,
+ * on the `seamshare_arrivals` channel. Safe to call from any thread.
+ */
+class ArrivalNotifier(context: Context) {
+    private val context = context.applicationContext
+    private val manager = this.context.getSystemService(NotificationManager::class.java)
+
+    /** True when the screen is off or the keyguard is up: then nobody sees an on-screen hint. */
+    fun phoneIsAway(): Boolean =
+        !context.getSystemService(PowerManager::class.java).isInteractive ||
+            context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+
+    /** Posts a notification for [item]; does nothing without the notification permission. Never throws. */
+    fun show(item: ShelfItem) {
+        if (!canNotify()) return
+        try {
+            post(item)
+        } catch (e: RuntimeException) { // e.g. SecurityException: the permission was revoked a moment ago
+            Log.w(TAG, "cannot notify", e)
+        }
+    }
+
+    private fun post(item: ShelfItem) {
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Received items", NotificationManager.IMPORTANCE_DEFAULT),
+        )
+        val id = notificationId(item.rowId)
+        // TODO(Task 10): plain text should open the Stage's Shelf instead of MainActivity.
+        val tap = openIntentFor(item) ?: Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val pending = PendingIntent.getActivity(
+            context, id, tap, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notification = Notification.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_seam)
+            .setContentTitle("From ${displayName(item.peerName)}")
+            .setContentText(summary(item))
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .setWhen(item.atMs)
+            .setShowWhen(true)
+            .build()
+        manager.notify(id, notification)
+    }
+
+    private fun canNotify(): Boolean =
+        manager.areNotificationsEnabled() &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
+
+    private companion object {
+        const val CHANNEL_ID = "seamshare_arrivals"
+        const val TAG = "SeamArrival"
+
+        /** Above the service's own notification id; distinct per Shelf row. */
+        const val FIRST_ID = 1000
+
+        /** Longest notification text taken from a received text, in chars. */
+        const val MAX_SUMMARY = 200
+
+        fun notificationId(rowId: Long): Int = FIRST_ID + (rowId % (Int.MAX_VALUE - FIRST_ID)).toInt()
+
+        /** The text's first line, the link, or the file name. */
+        fun summary(item: ShelfItem): String = when (item.kind) {
+            Kind.TEXT -> item.text.orEmpty().lineSequence().first().cut(MAX_SUMMARY)
+            Kind.LINK -> item.text.orEmpty().cut(MAX_SUMMARY)
+            else -> item.name
+        }
+
+        /** At most [max] chars, never splitting a surrogate pair. */
+        fun String.cut(max: Int): String {
+            if (length <= max) return this
+            val end = if (Character.isHighSurrogate(this[max - 1])) max - 1 else max
+            return substring(0, end) + "…"
+        }
+    }
+}
+
+/**
+ * What opening [item] does: links (http and https only) open in a browser, saved files open in
+ * a viewer for their type with a read grant, and anything else (plain text, a failed item) gives null.
+ */
+fun openIntentFor(item: ShelfItem): Intent? {
+    if (item.state != ShelfState.OK) return null
+    return when (item.kind) {
+        Kind.TEXT -> null
+        Kind.LINK -> {
+            val uri = item.text?.trim()?.let(Uri::parse) ?: return null
+            val web = uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrEmpty()
+            if (!web) return null
+            Intent(Intent.ACTION_VIEW, uri)
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        Kind.IMAGE, Kind.VIDEO, Kind.FILE -> {
+            val uri = item.uri?.let(Uri::parse)?.takeIf { it.scheme == ContentResolver.SCHEME_CONTENT } ?: return null
+            Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, item.mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+}

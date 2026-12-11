@@ -26,6 +26,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true // BuildConfig.DEBUG gates the temporary test button (Task 8, removed in Task 11)
     }
 }
 

@@ -51,8 +51,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import dev.seamshare.BuildConfig
+import dev.seamshare.core.ItemBody
+import dev.seamshare.core.ItemMeta
+import dev.seamshare.core.Kind
+import dev.seamshare.core.PairResult
 import dev.seamshare.core.Peer
 import dev.seamshare.core.PeerStatus
+import dev.seamshare.core.SendResult
 import dev.seamshare.data.MAX_DEVICE_NAME
 import dev.seamshare.net.NearbyDevice
 import dev.seamshare.service.AppGraph
@@ -61,6 +67,7 @@ import dev.seamshare.ui.displayName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 
 /** First API level that has the local network runtime permission (Android 17). */
 private const val API_LOCAL_NETWORK = 37
@@ -208,8 +215,58 @@ fun OnboardingScreen(graph: AppGraph, refreshKey: Int) {
                     )
                 }
             }
+            if (BuildConfig.DEBUG) item { TestItemsButton(graph, nearby.firstOrNull()) }
         }
     }
+}
+
+/**
+ * TEMPORARY (removed in Task 11), debug builds only: pairs with [target] (the first `Nearby`
+ * device) and sends it a text, a link and a 2 MiB file with a hostile name, then shows the
+ * results. It stores nothing in the trust store.
+ */
+@Composable
+private fun TestItemsButton(graph: AppGraph, target: NearbyDevice?) {
+    val scope = rememberCoroutineScope()
+    var running by remember { mutableStateOf(false) }
+    var results by remember { mutableStateOf(emptyList<String>()) }
+    Spacer(Modifier.height(12.dp))
+    OutlinedButton(
+        enabled = target != null && !running,
+        onClick = {
+            target?.let { to ->
+                running = true
+                results = listOf("Sending to ${displayName(to.name)}…")
+                scope.launch {
+                    results = withContext(Dispatchers.IO) { sendTestItems(graph, to) }
+                    running = false
+                }
+            }
+        },
+    ) { Text("Send test items") }
+    results.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+}
+
+/** TEMPORARY (removed in Task 11). Uses [AppGraph.client], which blocks: call it off the main thread. */
+private suspend fun sendTestItems(graph: AppGraph, target: NearbyDevice): List<String> {
+    val client = graph.client
+    val secret = when (val r = client.pair(target.endpoint)) {
+        is PairResult.Allowed -> r.secret
+        else -> return listOf("Pair: ${r::class.simpleName}")
+    }
+    suspend fun sendText(kind: Kind, name: String, text: String): SendResult = client.send(
+        target.endpoint, secret, ItemMeta(kind, name, text.toByteArray(Charsets.UTF_8).size.toLong(), "text/plain"),
+        ItemBody.Text(text),
+    )
+    val fileSize = 2 * 1024 * 1024
+    return listOf(
+        "Text: " + sendText(Kind.TEXT, "text", "meet at 6, gate 2"),
+        "Link: " + sendText(Kind.LINK, "link", "https://example.com"),
+        "File: " + client.send(
+            target.endpoint, secret, ItemMeta(Kind.FILE, "../../evil name.bin", fileSize.toLong(), "application/octet-stream"),
+            ItemBody.Stream { ByteArrayInputStream(ByteArray(fileSize) { (it % 251).toByte() }) },
+        ),
+    )
 }
 
 @Composable

@@ -19,16 +19,13 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import dev.seamshare.R
-import dev.seamshare.core.FileSink
-import dev.seamshare.core.Inbox
-import dev.seamshare.core.ItemMeta
 import dev.seamshare.core.PairDecision
 import dev.seamshare.core.PairPrompter
 import dev.seamshare.core.PeerInfo
 import dev.seamshare.core.SeamServer
+import dev.seamshare.inbox.ArrivalNotifier
 import dev.seamshare.net.NearbyDevice
 import dev.seamshare.onboarding.MainActivity
-import dev.seamshare.ui.displayName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,9 +35,6 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
-import java.io.File
-import java.io.FileOutputStream
-import java.io.OutputStream
 import java.net.Inet4Address
 
 /**
@@ -138,6 +132,12 @@ class SeamService : Service() {
         s.launch(Dispatchers.IO) {
             graph.discovery.devices.collect(::renameKnown)
         }
+        s.launch(Dispatchers.IO) { graph.inbox.deleteStalePending() }
+        val notifier = ArrivalNotifier(this)
+        s.launch(Dispatchers.IO) {
+            // When the phone is in use the overlay (Task 12) shows arrivals instead.
+            graph.inbox.arrivals.collect { item -> if (notifier.phoneIsAway()) notifier.show(item) }
+        }
     }
 
     /**
@@ -158,8 +158,8 @@ class SeamService : Service() {
         if (link == null) return // no Wi-Fi: nothing to serve, nobody to see
         val self = PeerInfo(graph.prefs.deviceId, name)
         if (server == null) {
-            val s = SeamServer(self, graph.trust, graph.once, graph.limiter, NoAnswerPrompter,
-                LoggingInbox(cacheDir), { visibleToNew }, graph.clock)
+            val s = SeamServer(self, graph.trust, graph.once, graph.limiter, AlwaysPrompter,
+                graph.inbox, { visibleToNew }, graph.clock)
             serverPort = try {
                 s.start(link.ipv4)
             } catch (e: Exception) {
@@ -260,57 +260,7 @@ class SeamService : Service() {
     }
 }
 
-/** TEMPORARY until Task 11 adds the pairing prompt: every request goes unanswered (the sender sees "no answer"). */
-private object NoAnswerPrompter : PairPrompter {
-    override suspend fun ask(from: PeerInfo): PairDecision? = null
-}
-
-/**
- * TEMPORARY until Task 8 adds the MediaStore inbox: logs what arrives and keeps nothing. Files
- * still follow the [FileSink] contract: written to a temp file in [cacheDir], deleted on abort,
- * and deleted after commit.
- */
-private class LoggingInbox(private val cacheDir: File) : Inbox {
-    override suspend fun text(from: PeerInfo, meta: ItemMeta, text: String) {
-        Log.i(TAG, "${meta.kind} from ${displayName(from.name)}: ${text.length} chars")
-    }
-
-    override fun openFile(from: PeerInfo, meta: ItemMeta): FileSink {
-        val file = File.createTempFile("incoming-", ".tmp", cacheDir) // IOException when storage is full
-        val stream = try {
-            FileOutputStream(file)
-        } catch (e: java.io.IOException) {
-            file.delete()
-            throw e
-        }
-        return object : FileSink {
-            override val out: OutputStream = stream
-
-            override fun commit(): String {
-                try {
-                    stream.close()
-                    Log.i(TAG, "${meta.kind} from ${displayName(from.name)}: ${file.length()} bytes (discarded)")
-                    return file.toURI().toString()
-                } finally {
-                    file.delete()
-                }
-            }
-
-            override fun abort() {
-                try {
-                    stream.close()
-                } finally {
-                    file.delete()
-                }
-            }
-        }
-    }
-
-    override fun failed(from: PeerInfo, meta: ItemMeta) {
-        Log.i(TAG, "${meta.kind} from ${displayName(from.name)} failed")
-    }
-
-    private companion object {
-        const val TAG = "SeamInbox"
-    }
+/** TEMPORARY (removed in Task 11): accepts every pairing request as "always", for testing receiving. */
+private object AlwaysPrompter : PairPrompter {
+    override suspend fun ask(from: PeerInfo): PairDecision = PairDecision.ALWAYS
 }
