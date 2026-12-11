@@ -1,5 +1,6 @@
 package dev.seamshare.ui
 
+import android.graphics.drawable.GradientDrawable
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -16,8 +17,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 
 /** SeamShare's holographic palette: cyan light on dark glass. */
 object Holo {
@@ -27,6 +30,16 @@ object Holo {
 
     /** Failure: a send that did not arrive. */
     val Alert = Color(0xFFFF4D5E)
+
+    /** How long a portal ring takes to open. */
+    const val PORTAL_OPEN_MS = 300L
+}
+
+/** [HoloCard]'s glass and frame for views outside Compose (overlay windows); [density] in px per dp. */
+fun holoCardBackground(density: Float): GradientDrawable = GradientDrawable().apply {
+    setColor(Holo.Glass.toArgb())
+    setStroke((1 * density).roundToInt().coerceAtLeast(1), Holo.Cyan.toArgb())
+    cornerRadius = 16 * density
 }
 
 /**

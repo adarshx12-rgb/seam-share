@@ -24,7 +24,9 @@ import dev.seamshare.core.SeamServer
 import dev.seamshare.inbox.ArrivalNotifier
 import dev.seamshare.net.NearbyDevice
 import dev.seamshare.onboarding.MainActivity
+import dev.seamshare.overlay.ArrivalOverlay
 import dev.seamshare.overlay.OrbController
+import dev.seamshare.overlay.deliverArrival
 import dev.seamshare.overlay.PairPromptOverlay
 import dev.seamshare.overlay.orbDimmed
 import dev.seamshare.stage.OutgoingCache
@@ -64,6 +66,9 @@ class SeamService : Service() {
     /** The floating orb; touched only on the main thread. */
     private var orb: OrbController? = null
 
+    /** Shows arrivals while the phone is in use; touched only on the main thread. */
+    private var arrivalOverlay: ArrivalOverlay? = null
+
     // Touched only on [serial].
     private var server: SeamServer? = null
     private var serverKey: Pair<String, String>? = null
@@ -93,6 +98,8 @@ class SeamService : Service() {
     override fun onDestroy() {
         orb?.hide()
         orb = null
+        arrivalOverlay?.dismiss()
+        arrivalOverlay = null
         prompter.close() // an open request is removed and goes unanswered
         wifiCallback?.let { connectivity().unregisterNetworkCallback(it) }
         wifiCallback = null
@@ -164,9 +171,13 @@ class SeamService : Service() {
         }
         s.launch(Dispatchers.IO) { graph.inbox.deleteStalePending() }
         val notifier = ArrivalNotifier(this)
+        val overlay = ArrivalOverlay(this)
+        arrivalOverlay = overlay
         s.launch(Dispatchers.IO) {
-            // When the phone is in use the overlay (Task 12) shows arrivals instead.
-            graph.inbox.arrivals.collect { item -> if (notifier.phoneIsAway()) notifier.show(item) }
+            // In use: the arrival overlay; away, or if the overlay cannot show: a notification.
+            graph.inbox.arrivals.collect { item ->
+                deliverArrival(notifier::phoneIsAway, { withContext(Dispatchers.Main) { overlay.show(item) } }) { notifier.show(item) }
+            }
         }
         s.launch(Dispatchers.IO) { OutgoingCache.sweep(this@SeamService) } // copies left by an earlier process
         val orb = OrbController(this, graph.prefs, ::openStage)

@@ -380,6 +380,9 @@ class PairPromptOverlay(
             if (tokenMatches(request.token, token)) request.answer.complete(decision)
         }
 
+        /** Main thread: the height of the request card on screen, 0 when none is shown. */
+        internal fun cardHeightOnScreen(): Int = open.get()?.card?.height ?: 0
+
         /** No request is open. For tests. */
         internal fun isIdle(): Boolean = open.get() == null
     }
