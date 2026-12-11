@@ -149,7 +149,7 @@ fun StageScreen(
                 BranchView(strangers, pairing, phase, onTapEnd = { confirmId = it.id }, onClose = { vm.showBranch(false) })
             } else {
                 PortalRow(
-                    portals, failedOn, spots,
+                    portals, failedOn, spots, canSend = card is Card.Ready && !sending,
                     onTapPortal = { id -> if (card is Card.Ready && !sending) tapped = id }, // no card: nothing
                     onNewDevice = { if (!sending) vm.showBranch(true) },
                 )
@@ -211,6 +211,7 @@ private fun PortalRow(
     portals: List<Portal>,
     failedOn: String?,
     spots: MutableMap<String, Spot>,
+    canSend: Boolean,
     onTapPortal: (String) -> Unit,
     onNewDevice: () -> Unit,
 ) {
@@ -218,7 +219,7 @@ private fun PortalRow(
     // A tap between the portals is not a scrim tap.
     Row(Modifier.fillMaxWidth().swallowTaps(), verticalAlignment = Alignment.Top) {
         val items: @Composable RowScope.() -> Unit = {
-            portals.forEach { p -> PortalNode(p, failed = p.device.id == failedOn, spots) { onTapPortal(p.device.id) } }
+            portals.forEach { p -> PortalNode(p, failed = p.device.id == failedOn, spots, canSend) { onTapPortal(p.device.id) } }
         }
         when {
             portals.isEmpty() -> Box(Modifier.weight(1f).heightIn(min = 64.dp), contentAlignment = Alignment.Center) {
@@ -232,9 +233,12 @@ private fun PortalRow(
 }
 
 @Composable
-private fun PortalNode(portal: Portal, failed: Boolean, spots: MutableMap<String, Spot>, onTap: () -> Unit) {
+private fun PortalNode(portal: Portal, failed: Boolean, spots: MutableMap<String, Spot>, canSend: Boolean, onTap: () -> Unit) {
+    // Only a card ready to go makes the portal a `Send` button; otherwise its taps are swallowed
+    // (not scrim taps) without announcing an action.
+    val tap = if (canSend) Modifier.clickable(role = Role.Button, onClickLabel = "Send", onClick = onTap) else Modifier.swallowTaps()
     Column(
-        Modifier.width(84.dp).clickable(role = Role.Button, onClickLabel = "Send", onClick = onTap),
+        Modifier.width(84.dp).then(tap),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         PortalRing(

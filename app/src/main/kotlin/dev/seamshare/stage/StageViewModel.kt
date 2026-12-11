@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
@@ -182,7 +183,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
      * if storing failed.
      */
     private suspend fun storeTrusted(allowed: PairResult.Allowed): Boolean =
-        withContext(NonCancellable + Dispatchers.IO) {
+        withContext(NonCancellable + deps.io) {
             try {
                 deps.trust(allowed.peer.id, allowed.peer.name, allowed.secret)
                 true
@@ -216,9 +217,22 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         loadJob = viewModelScope.launch {
             var built: Card? = null
             var taken = false
+            // A cancelled load interrupts the thread, which stops a copy between chunks, and closes
+            // what the copy reads, which wakes a read blocked on a pipe or a stalled provider.
+            val closer = StreamCloser()
+            val watcher = launch(deps.io) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    closer.cancel()
+                }
+            }
             try {
-                // A cancelled load interrupts the thread, which stops a copy between chunks.
-                runInterruptible(Dispatchers.IO) { built = build() }
+                try {
+                    runInterruptible(deps.io) { built = closer.use(build) }
+                } finally {
+                    watcher.cancel()
+                }
                 if (gen == generation && _phase.value == SendPhase.Idle) {
                     setCard(built!!)
                     taken = true

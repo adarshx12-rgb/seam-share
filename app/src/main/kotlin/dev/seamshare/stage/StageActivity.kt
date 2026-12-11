@@ -1,9 +1,17 @@
 package dev.seamshare.stage
 
+import android.app.ActivityManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -89,24 +97,86 @@ class StageActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        stopPickerHold()
         applicationContext.graph.stageShown.value = true
         vm.setStagePresent(true)
     }
 
     override fun onStop() {
         super.onStop()
+        if (isChangingConfigurations) return
         // The picker covering the Stage is still the Stage at work: the orb stays hidden, so a tap
-        // on it cannot pull the Stage over the picker.
-        if (!isChangingConfigurations && !pickerOpen) {
-            applicationContext.graph.stageShown.value = false
-            // A pairing attempt runs on to its answer (so both phones agree), but sends nothing now.
-            vm.setStagePresent(false)
-        }
+        // on it cannot pull the Stage over the picker; but only while that lasts (see pickerHoldsOrb).
+        if (pickerOpen) startPickerHold() else leave()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        stopPickerHold()
         if (isFinishing) applicationContext.graph.stageShown.value = false // never leave the orb hidden
+    }
+
+    /** The Stage is gone from the screen: the orb returns; a pairing attempt runs on but sends nothing. */
+    private fun leave() {
+        applicationContext.graph.stageShown.value = false
+        vm.setStagePresent(false)
+    }
+
+    // --- the orb stays hidden for the picker, within bounds ---
+
+    private val main = Handler(Looper.getMainLooper())
+    private var holdSince: Long? = null
+    private var holdScreenOff: BroadcastReceiver? = null
+    private val holdCheck = Runnable { checkPickerHold() }
+
+    private fun startPickerHold() {
+        holdSince = SystemClock.elapsedRealtime()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) = checkPickerHold()
+        }
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(receiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(receiver, filter)
+        }
+        holdScreenOff = receiver
+        main.postDelayed(holdCheck, PICKER_HOLD_CHECK_MS)
+    }
+
+    private fun checkPickerHold() {
+        val since = holdSince ?: return
+        val screenOn = getSystemService(PowerManager::class.java).isInteractive
+        if (pickerHoldsOrb(pickerOpen, taskInForeground(), screenOn, SystemClock.elapsedRealtime() - since)) {
+            main.removeCallbacks(holdCheck)
+            main.postDelayed(holdCheck, PICKER_HOLD_CHECK_MS)
+        } else {
+            stopPickerHold()
+            leave() // the orb returns; tapping it brings the Stage (and its picker) back
+        }
+    }
+
+    private fun stopPickerHold() {
+        holdSince = null
+        main.removeCallbacks(holdCheck)
+        holdScreenOff?.let(::unregisterReceiver)
+        holdScreenOff = null
+    }
+
+    /**
+     * Whether the Stage's task (with the picker on top) is still the one on screen: Home or
+     * Recents sends it to the background. Android 12+ only; before that the hold ends on screen-off
+     * or after [PICKER_HOLD_MAX_MS].
+     */
+    private fun taskInForeground(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return try {
+            getSystemService(ActivityManager::class.java).appTasks
+                .firstNotNullOfOrNull { task -> task.taskInfo?.takeIf { it.taskId == taskId } }?.isVisible ?: false
+        } catch (e: RuntimeException) { // the task is gone, or the system is not answering
+            Log.w(TAG, "cannot tell whether the Stage is in front: ${e.javaClass.simpleName}")
+            false
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -153,3 +223,16 @@ class StageActivity : ComponentActivity() {
                 .apply { if (openShelf) putExtra(EXTRA_OPEN_SHELF, true) }
     }
 }
+
+/** Longest the orb stays hidden for an open picker. */
+internal const val PICKER_HOLD_MAX_MS = 120_000L
+
+/** How often a held orb checks whether the hold still applies. */
+internal const val PICKER_HOLD_CHECK_MS = 1_000L
+
+/**
+ * Whether the `+ Files` picker keeps the orb hidden: only while it is open over the Stage, the
+ * Stage's task is in front, the screen is on, and for at most [PICKER_HOLD_MAX_MS].
+ */
+internal fun pickerHoldsOrb(pickerOpen: Boolean, taskInForeground: Boolean, screenOn: Boolean, heldForMs: Long): Boolean =
+    pickerOpen && taskInForeground && screenOn && heldForMs < PICKER_HOLD_MAX_MS

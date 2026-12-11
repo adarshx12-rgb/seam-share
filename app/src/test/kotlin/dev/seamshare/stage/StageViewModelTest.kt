@@ -18,11 +18,12 @@ import dev.seamshare.data.ShelfState
 import dev.seamshare.net.NearbyDevice
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
+import org.junit.Before
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -33,8 +34,12 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.IOException
 import java.util.Collections
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** The send path and card loading, with fake app parts ([StageDeps]). */
@@ -81,13 +86,31 @@ class StageViewModelTest {
             rows += item
         }
         override fun nowMs() = 1_234L
-        override val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        /** The test's own threads: shut down after each test, so none can outlive a failure. */
+        val threads: ExecutorService = Executors.newCachedThreadPool { r -> Thread(r, "stage-test").apply { isDaemon = true } }
+        override val io = threads.asCoroutineDispatcher()
+        override val scope = CoroutineScope(SupervisorJob() + io)
     }
 
     private val deps = FakeDeps()
 
+    /** Lets a deliberately slow card builder finish (also when an assertion failed first). */
+    private val slowGo = AtomicBoolean(false)
+
+    @Before
+    fun plentyOfRoom() {
+        OutgoingCache.freeSpace = { Long.MAX_VALUE / 4 } // whatever this machine's disk holds
+    }
+
     @After
-    fun stop() = deps.scope.cancel()
+    fun stop() {
+        slowGo.set(true)
+        deps.scope.cancel()
+        deps.threads.shutdownNow()
+        deps.threads.awaitTermination(5, TimeUnit.SECONDS)
+        OutgoingCache.freeSpace = File::getUsableSpace
+    }
 
     private fun idleUntil(done: () -> Boolean) {
         val until = System.currentTimeMillis() + 5_000
@@ -127,6 +150,29 @@ class StageViewModelTest {
         assertTrue(vm.done().anyFailed)
         assertEquals(listOf(ShelfState.FAILED, ShelfState.FAILED), deps.rows.map { it.state })
         assertTrue(deps.sent.isEmpty())
+    }
+
+    @Test
+    fun aPeerGoneFromDiscoveryAtTheFlingGetsAFailedRowPerItemAndNothingSent() {
+        val vm = ready(text("one"), text("two"))
+        deps.nearbyFlow.value = emptyList() // dropped by discovery just before the fling
+        idleUntil { vm.portals.value.isEmpty() }
+        vm.sendTo("b")
+        assertTrue(vm.done().anyFailed)
+        assertEquals(listOf(ShelfState.FAILED, ShelfState.FAILED), deps.rows.map { it.state })
+        assertTrue(deps.sent.isEmpty())
+    }
+
+    @Test
+    fun aNewerLoadClosesTheStreamAnOlderCopyIsBlockedOn() {
+        val vm = StageViewModel(deps)
+        val blocked = BlockingStream()
+        vm.load { OutgoingCache.copyFrom(context, { blocked })?.let { cardOf(emptyList()) } ?: Card.Unreadable("x") }
+        assertTrue(blocked.reading.await(5, TimeUnit.SECONDS))
+        val fresh = cardOf(listOf(text("new")))
+        vm.load { fresh } // cancels the first load
+        idleUntil { blocked.closed && vm.card.value === fresh }
+        assertFalse(vm.preparing.value)
     }
 
     @Test
@@ -190,7 +236,6 @@ class StageViewModelTest {
     @Test
     fun theNewestLoadWinsAndAStaleCardIsReleased() {
         val vm = StageViewModel(deps)
-        val slowGo = AtomicBoolean(false)
         val stale = OutgoingCache.copyFrom(context, { ByteArrayInputStream(ByteArray(3)) })!!
         val staleCard = cardOf(listOf(OutItem(ItemMeta(Kind.FILE, "old", 3, "application/pdf"), ItemBody.Stream(CachedFile(stale)), null, "u")))
         vm.load {

@@ -1,5 +1,7 @@
 package dev.seamshare.stage
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -13,6 +15,7 @@ import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
 import dev.seamshare.core.ItemBody
 import dev.seamshare.core.Kind
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -28,15 +31,43 @@ import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 class CardSourceTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
 
+    private val realFreeSpace = OutgoingCache.freeSpace
+
     @Before
     fun provider() {
         Robolectric.setupContentProvider(FakeDocs::class.java, FakeDocs.AUTHORITY)
+        // Plenty of room, whatever this machine's disk holds; tests of the reserve pass their own.
+        OutgoingCache.freeSpace = { Long.MAX_VALUE / 4 }
     }
+
+    @After
+    fun restoreFreeSpace() {
+        OutgoingCache.freeSpace = realFreeSpace
+    }
+
+    /** Registers [authority] as one of SeamShare's own providers (serving [FakeDocs]). */
+    private fun ownProvider(authority: String = "dev.seamshare.test.own"): String {
+        Robolectric.setupContentProvider(FakeDocs::class.java, authority)
+        shadowOf(context.packageManager).addOrUpdateProvider(
+            ProviderInfo().apply {
+                this.authority = authority
+                packageName = context.packageName
+                name = FakeDocs::class.java.name
+            },
+        )
+        return authority
+    }
+
+    private fun clipboardUri(uri: Uri) =
+        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newRawUri("x", uri))
 
     private fun doc(path: String): Uri = Uri.parse("content://${FakeDocs.AUTHORITY}/$path")
 
@@ -172,16 +203,76 @@ class CardSourceTest {
     }
 
     @Test
+    fun theServingAuthorityDropsAUserIdPrefix() {
+        assertEquals("a.b", servingAuthority("a.b"))
+        assertEquals("a.b", servingAuthority("0@a.b"))
+        assertEquals("a.b", servingAuthority("10@x@a.b"))
+        assertNull(servingAuthority(null))
+        assertNull(servingAuthority("0@"))
+    }
+
+    @Test
+    fun aUserIdPrefixDoesNotGetPastTheOwnDocumentCheck() {
+        val own = ownProvider()
+        val prefixed = Uri.parse("content://0@$own/photo")
+        assertSame(Card.None, CardSource.fromShareIntent(context, send(prefixed)))
+        assertSame(Card.None, CardSource.fromShareIntent(context, sendMultiple(listOf(prefixed))))
+    }
+
+    @Test
+    fun ownDocumentsOnTheClipboardAreRefused() {
+        val own = ownProvider()
+        clipboardUri(Uri.parse("content://$own/photo"))
+        assertSame(Card.None, CardSource.fromClipboard(context))
+        clipboardUri(Uri.parse("content://0@$own/photo"))
+        assertSame(Card.None, CardSource.fromClipboard(context))
+        clipboardUri(doc("photo")) // control: another app's image still makes a card
+        assertEquals("photo.jpg", (CardSource.fromClipboard(context) as Card.Ready).items.single().meta.name)
+    }
+
+    @Test
+    fun aClipboardImageThatCannotBeReadShowsTheEmptyHint() {
+        clipboardUri(doc("gonephoto"))
+        assertSame(Card.None, CardSource.fromClipboard(context))
+        // A pick of the same document still says it could not be read.
+        assertEquals(Card.Unreadable("Couldn't read gone.jpg"), CardSource.fromUris(context, listOf(doc("gonephoto"))))
+    }
+
+    @Test
+    fun aSendOfARefusedStreamFallsBackToItsText() {
+        val own = ownProvider()
+        val share = send(Uri.parse("content://$own/photo")).putExtra(Intent.EXTRA_TEXT, "meet at 6")
+        assertEquals("meet at 6", (CardSource.fromShareIntent(context, share) as Card.Ready).items.single().text)
+    }
+
+    @Test
+    fun cancellingWakesACopyBlockedInARead() {
+        val before = outgoing()
+        val blocked = BlockingStream()
+        val closer = StreamCloser()
+        var result: File? = File("not run")
+        val worker = Thread { result = closer.use { OutgoingCache.copyFrom(context, { blocked }) } }
+        worker.start()
+        assertTrue(blocked.reading.await(5, TimeUnit.SECONDS))
+        closer.cancel() // the load was cancelled: an interrupt alone would not wake the read
+        worker.join(5_000)
+        assertFalse(worker.isAlive)
+        assertNull(result)
+        assertTrue(blocked.closed)
+        assertEquals(before, outgoing())
+    }
+
+    @Test
+    fun aStreamRegisteredAfterCancelIsClosedAtOnce() {
+        val closer = StreamCloser().apply { cancel() }
+        val blocked = BlockingStream()
+        assertNull(closer.use { OutgoingCache.copyFrom(context, { blocked }) })
+        assertTrue(blocked.closed)
+    }
+
+    @Test
     fun aShareOfSeamSharesOwnDocumentsIsRefusedButAPickIsNot() {
-        val own = "dev.seamshare.test.own"
-        Robolectric.setupContentProvider(FakeDocs::class.java, own)
-        shadowOf(context.packageManager).addOrUpdateProvider(
-            ProviderInfo().apply {
-                authority = own
-                packageName = context.packageName
-                name = FakeDocs::class.java.name
-            },
-        )
+        val own = ownProvider()
         val mine = Uri.parse("content://$own/photo")
         assertSame(Card.None, CardSource.fromShareIntent(context, send(mine)))
         assertSame(Card.None, CardSource.fromShareIntent(context, sendMultiple(listOf(mine))))
@@ -246,7 +337,43 @@ class CardSourceTest {
     }
 }
 
-/** Documents: `photo` (5 bytes), `hostile` (a path in its name), `nosize` (no SIZE), `broken` (query throws), `unopenable`. */
+/** A stream whose first read blocks until it is closed, then fails as a closed pipe does. */
+class BlockingStream : InputStream() {
+    val reading = CountDownLatch(1)
+    private val closedLatch = CountDownLatch(1)
+    val closed: Boolean get() = closedLatch.count == 0L
+
+    override fun read(): Int = throw UnsupportedOperationException()
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        reading.countDown()
+        // Ignores interrupts, like a read blocked in the kernel; gives up after 10 s so a broken test cannot hang.
+        var interrupted = false
+        try {
+            val end = System.nanoTime() + 10_000_000_000L
+            while (closedLatch.count > 0) {
+                if (System.nanoTime() > end) return -1
+                try {
+                    closedLatch.await(100, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            throw IOException("stream closed")
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
+    override fun close() {
+        closedLatch.countDown()
+    }
+}
+
+/**
+ * Documents: `photo` (5 bytes), `hostile` (a path in its name), `nosize` (no SIZE), `broken`
+ * (query throws), `unopenable`, `gonephoto` (an image that cannot be opened).
+ */
 class FakeDocs : ContentProvider() {
     private data class Doc(val name: String?, val size: Long?, val mime: String, val bytes: ByteArray)
 
@@ -255,6 +382,7 @@ class FakeDocs : ContentProvider() {
         "hostile" to Doc("../../evil name.pdf", 3, "application/pdf", "pdf".toByteArray()),
         "nosize" to Doc("clip.mp4", null, "video/mp4", "hello video".toByteArray()),
         "unopenable" to Doc("locked.bin", 3, "application/octet-stream", ByteArray(3)),
+        "gonephoto" to Doc("gone.jpg", 3, "image/jpeg", ByteArray(3)),
     )
 
     private fun docOf(uri: Uri): Doc? = docs[uri.lastPathSegment]
@@ -270,7 +398,7 @@ class FakeDocs : ContentProvider() {
     override fun getType(uri: Uri): String? = docOf(uri)?.mime
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
-        if (closed || uri.lastPathSegment == "unopenable") throw FileNotFoundException("no grant")
+        if (closed || uri.lastPathSegment == "unopenable" || uri.lastPathSegment == "gonephoto") throw FileNotFoundException("no grant")
         val d = docOf(uri) ?: throw FileNotFoundException()
         val f = File.createTempFile("doc", null).apply { writeBytes(d.bytes); deleteOnExit() }
         return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)

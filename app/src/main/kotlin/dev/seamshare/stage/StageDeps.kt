@@ -9,6 +9,7 @@ import dev.seamshare.core.SendResult
 import dev.seamshare.data.ShelfItem
 import dev.seamshare.net.NearbyDevice
 import dev.seamshare.service.AppGraph
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -48,6 +49,9 @@ interface StageDeps {
 
     /** Outlives the Stage: a send that has started finishes in it. */
     val scope: CoroutineScope
+
+    /** Where blocking work runs (building cards, storing a trusted phone). */
+    val io: CoroutineDispatcher get() = Dispatchers.IO
 }
 
 /** [StageDeps] from the app's [AppGraph]. */

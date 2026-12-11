@@ -15,6 +15,7 @@ import dev.seamshare.core.ItemMeta
 import dev.seamshare.core.Kind
 import dev.seamshare.core.classifyClipboardText
 import dev.seamshare.core.sanitizeFileName
+import java.io.Closeable
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileNotFoundException
@@ -58,40 +59,49 @@ object CardSource {
         val first = clip.getItemAt(0)
         first.text?.toString()?.let { return cardForText(it) }
         val uri = first.uri?.takeIf(::isContentUri) ?: return Card.None
+        // Any app in front can put a URI there: SeamShare's own documents are refused, as for a share.
+        val own = ownDocuments(context)
+        if (own(uri)) return Card.None
         val mime = try {
             context.contentResolver.getType(uri)
         } catch (e: RuntimeException) {
             null
         }
         if (mime?.startsWith("image/") != true) return Card.None
-        return fromUris(context, listOf(uri))
+        // A clipboard image that cannot be read (long gone) is no reason to say so on every open.
+        return cardFromUris(context, listOf(uri), own).takeUnless { it is Card.Unreadable } ?: Card.None
     }
 
-    /** Picked or shared documents; any that cannot be read are left out, and the card says so. */
+    /** Picked documents (the user's own choice); any that cannot be read are left out, and the card says so. */
     fun fromUris(context: Context, uris: List<Uri>): Card = cardFromUris(context, uris)
 
     private fun cardFromUris(context: Context, uris: List<Uri?>, refused: (Uri) -> Boolean = { false }): Card {
-        val candidates = uris.filterNotNull().filter { isContentUri(it) && !refused(it) }.distinct()
-        val reads = acceptedUris(candidates).map { readUri(context, it) }
+        val distinct = uris.filterNotNull().filter(::isContentUri).distinct()
+        // The cap first, so at most MAX_SHARE_ITEMS are checked and read.
+        val reads = acceptedUris(distinct).filterNot(refused).map { readUri(context, it) }
         return cardOf(
             reads.mapNotNull { (it as? Read.Ok)?.item },
             failedNames = reads.mapNotNull { it as? Read.Failed }.map { it.name },
-            capped = candidates.size > MAX_SHARE_ITEMS,
+            capped = distinct.size > MAX_SHARE_ITEMS,
         )
     }
 
     /**
-     * True for a `content:` URI served by one of SeamShare's own providers: another app must not
-     * get SeamShare to read its own private data into a card (a confused deputy).
+     * Tells whether a `content:` URI is served by one of SeamShare's own providers: another app must
+     * not get SeamShare to read its own private data into a card (a confused deputy). Each
+     * authority is looked up once per returned function.
      */
-    private fun isOwnDocument(context: Context, uri: Uri): Boolean {
-        val authority = uri.authority ?: return false
-        return try {
+    private fun ownDocuments(context: Context): (Uri) -> Boolean {
+        val known = HashMap<String, Boolean>()
+        return { uri -> servingAuthority(uri.authority)?.let { known.getOrPut(it) { isOwnAuthority(context, it) } } ?: false }
+    }
+
+    private fun isOwnAuthority(context: Context, authority: String): Boolean =
+        try {
             context.packageManager.resolveContentProvider(authority, 0)?.packageName == context.packageName
         } catch (e: RuntimeException) {
             true // cannot tell: refuse
         }
-    }
 
     /**
      * `ACTION_SEND` (a `content:` stream, else the text), `ACTION_SEND_MULTIPLE` (streams) and
@@ -99,11 +109,12 @@ object CardSource {
      */
     fun fromShareIntent(context: Context, intent: Intent): Card =
         try {
-            val own = { uri: Uri -> isOwnDocument(context, uri) }
+            val own = ownDocuments(context)
             when (intent.action) {
                 Intent.ACTION_SEND -> {
-                    val stream = intent.uriExtra(Intent.EXTRA_STREAM)?.takeIf(::isContentUri)
-                    if (stream != null) cardFromUris(context, listOf(stream), own)
+                    // A refused stream is as if there were none: the text, if any, is shared instead.
+                    val stream = intent.uriExtra(Intent.EXTRA_STREAM)?.takeIf(::isContentUri)?.takeUnless(own)
+                    if (stream != null) cardFromUris(context, listOf(stream))
                     else cardForText(intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
                 }
                 Intent.ACTION_SEND_MULTIPLE -> cardFromUris(context, intent.uriListExtra(Intent.EXTRA_STREAM), own)
@@ -181,6 +192,13 @@ private const val ROOM_CHECK_BYTES = 8L shl 20
 
 /** Only `content:` URIs are read; `file:` and everything else is refused. */
 internal fun isContentUri(uri: Uri?): Boolean = uri?.scheme?.lowercase() == ContentResolver.SCHEME_CONTENT
+
+/**
+ * The provider authority a `content:` URI is really served by: a `userId@` prefix (as in
+ * `content://0@authority/…`) is dropped, as ContentResolver drops it. Null without an authority.
+ */
+internal fun servingAuthority(authority: String?): String? =
+    authority?.substringAfterLast('@')?.takeIf { it.isNotEmpty() }
 
 /** The content URIs of [uris], each once, at most [MAX_SHARE_ITEMS]. */
 internal fun acceptedUris(uris: List<Uri?>): List<Uri> =
@@ -297,12 +315,15 @@ internal class CachedFile(val file: File) : () -> InputStream {
 internal object OutgoingCache {
     private val live: MutableSet<File> = Collections.synchronizedSet(HashSet())
 
+    /** Free bytes in a folder; replaced in tests, which must not depend on the machine's free disk. */
+    @Volatile internal var freeSpace: (File) -> Long = File::getUsableSpace
+
     private fun dir(context: Context) = File(context.cacheDir, "outgoing")
 
     /**
      * Copies [uri] into a new cache file; null (and nothing left behind) if it cannot be read, is
-     * bigger than [MAX_COPY_BYTES], would leave less than [MIN_FREE_BYTES] free, or the thread is
-     * interrupted (the Stage's load was cancelled).
+     * bigger than [MAX_COPY_BYTES], would leave less than [MIN_FREE_BYTES] free, or the load was
+     * cancelled (the thread is interrupted, or the [StreamCloser] of this thread closed the stream).
      */
     fun copy(context: Context, resolver: ContentResolver, uri: Uri): File? =
         copyFrom(context, { resolver.openInputStream(uri) })
@@ -313,14 +334,21 @@ internal object OutgoingCache {
         open: () -> InputStream?,
         maxBytes: Long = MAX_COPY_BYTES,
         minFreeBytes: Long = MIN_FREE_BYTES,
-        usableSpace: (File) -> Long = File::getUsableSpace,
+        usableSpace: (File) -> Long = freeSpace,
     ): File? {
         val dir = dir(context).apply { mkdirs() }
         val file = File(dir, UUID.randomUUID().toString())
         live += file
+        val closer = StreamCloser.current.get()
         return try {
             val input = open() ?: throw FileNotFoundException("no stream")
-            input.use { src -> file.outputStream().use { copyBounded(src, it, maxBytes) { usableSpace(dir) - minFreeBytes } } }
+            // Cancelling the load closes the stream: that wakes a read blocked on a pipe or a stalled provider.
+            closer?.register(input)
+            try {
+                input.use { src -> file.outputStream().use { copyBounded(src, it, maxBytes) { usableSpace(dir) - minFreeBytes } } }
+            } finally {
+                closer?.unregister(input)
+            }
             file
         } catch (e: IOException) {
             Log.w("SeamStage", "cannot copy a document: ${e.javaClass.simpleName}")
@@ -340,6 +368,57 @@ internal object OutgoingCache {
     /** Deletes cache files not in use by this process. Disk I/O: call it off the main thread. */
     fun sweep(context: Context) {
         dir(context).listFiles()?.forEach { f -> if (f !in live) f.delete() }
+    }
+}
+
+/**
+ * Closes the streams a card load is reading when the load is cancelled: interrupting the thread
+ * does not wake a read that is blocked. [current] is the closer of the load running on this
+ * thread (set by [use]); copies register their source with it. Thread-safe.
+ */
+internal class StreamCloser {
+    private val open = HashSet<Closeable>()
+    private var cancelled = false
+
+    /** Closes [c] at once if already cancelled. */
+    fun register(c: Closeable) {
+        val now = synchronized(this) { if (cancelled) true else { open += c; false } }
+        if (now) closeQuietly(c)
+    }
+
+    @Synchronized
+    fun unregister(c: Closeable) {
+        open -= c
+    }
+
+    /** Closes every registered stream, and any registered later. */
+    fun cancel() {
+        val all = synchronized(this) {
+            cancelled = true
+            open.toList().also { open.clear() }
+        }
+        all.forEach(::closeQuietly)
+    }
+
+    /** Runs [block] with this closer as the thread's [current]. */
+    fun <T> use(block: () -> T): T {
+        current.set(this)
+        try {
+            return block()
+        } finally {
+            current.remove()
+        }
+    }
+
+    private fun closeQuietly(c: Closeable) {
+        try {
+            c.close()
+        } catch (_: IOException) {
+        }
+    }
+
+    companion object {
+        val current = ThreadLocal<StreamCloser?>()
     }
 }
 
