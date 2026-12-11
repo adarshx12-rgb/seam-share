@@ -14,13 +14,16 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
+import android.webkit.MimeTypeMap
 import dev.seamshare.R
 import dev.seamshare.core.Kind
+import dev.seamshare.data.Direction
 import dev.seamshare.data.ShelfItem
 import dev.seamshare.data.ShelfState
 import dev.seamshare.stage.StageActivity
 import dev.seamshare.ui.displayName
 import dev.seamshare.ui.displayText
+import java.util.Locale
 
 /**
  * Notifies about received items while nobody is looking at the phone: one notification per item,
@@ -116,6 +119,7 @@ fun phoneIsAway(context: Context): Boolean =
 /**
  * What opening [item] does: links (http and https only) open in a browser, saved files open in
  * a viewer for their type with a read grant, and anything else (plain text, a failed item) gives null.
+ * The type of a received file is never the sender's word for it: see [openType].
  */
 fun openIntentFor(item: ShelfItem): Intent? {
     if (item.state != ShelfState.OK) return null
@@ -130,7 +134,7 @@ fun openIntentFor(item: ShelfItem): Intent? {
         Kind.IMAGE, Kind.VIDEO, Kind.FILE -> {
             val uri = item.uri?.let(Uri::parse)?.takeIf { it.scheme == ContentResolver.SCHEME_CONTENT } ?: return null
             Intent(Intent.ACTION_VIEW)
-                .setDataAndType(uri, item.mime)
+                .setDataAndType(uri, openType(item))
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
@@ -145,3 +149,18 @@ fun webUriOf(text: String?): Uri? {
     val web = uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrEmpty()
     return uri.takeIf { web }
 }
+
+/**
+ * The type a file is opened as. A received file's stored type came from the sender, who could
+ * label anything as anything to pick the app that opens it; so it is the type of the name
+ * MediaStore saved it under (MediaStore keeps a saved file's extension in line with its type),
+ * or `application/octet-stream` when that says nothing. A sent file keeps the type its own
+ * provider gave.
+ */
+internal fun openType(item: ShelfItem, guess: (String) -> String? = ::typeFromExtension): String {
+    if (item.direction == Direction.SENT) return item.mime
+    val ext = item.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    return ext.takeIf { it.isNotEmpty() }?.let(guess) ?: "application/octet-stream"
+}
+
+private fun typeFromExtension(ext: String): String? = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)

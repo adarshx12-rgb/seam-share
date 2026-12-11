@@ -24,7 +24,6 @@ import dev.seamshare.data.ShelfItem
 import dev.seamshare.data.ShelfState
 import dev.seamshare.stage.StageActivity
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
@@ -152,18 +151,16 @@ class ArrivalOverlayTest {
     @Test
     fun anArrivalWhileAPairPromptCardIsUpGoesToTheNotification() {
         ShadowSettings.setCanDrawOverlays(true)
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // Everything on the main looper, so idling it runs the whole prompt up to its card.
+        val mainLooper = Handler(Looper.getMainLooper()).asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainLooper)
         val prompter = PairPromptOverlay(
-            app, NoPeers, ui = Handler(Looper.getMainLooper()).asCoroutineDispatcher(), throttle = PromptThrottle { 0L },
+            app, NoPeers, ui = mainLooper, throttle = PromptThrottle { 0L }, io = mainLooper,
         )
         try {
             scope.launch { prompter.ask(PeerInfo("p", "Pixel")) }
-            val until = System.currentTimeMillis() + 5_000
-            while (!PairPromptOverlay.cardOnScreen()) {
-                check(System.currentTimeMillis() < until) { "timed out" }
-                looper.idle()
-                Thread.sleep(5) // the prompt reads the known phones on an IO thread first
-            }
+            looper.idle()
+            assertTrue(PairPromptOverlay.cardOnScreen())
             assertFalse(overlay.show(text("hi"))) // the real call: the caller then posts the notification
             assertTrue(windows().isEmpty())
         } finally {

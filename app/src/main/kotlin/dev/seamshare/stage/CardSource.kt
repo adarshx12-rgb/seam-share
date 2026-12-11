@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.MimeTypeMap
@@ -71,8 +72,9 @@ object CardSource {
         val first = clip.getItemAt(0)
         first.text?.toString()?.let { return cardForText(it) }
         val uri = first.uri?.takeIf(::isContentUri) ?: return Card.None
-        // Any app in front can put a URI there: SeamShare's own documents are refused, as for a share.
-        val own = ownDocuments(context)
+        // Any app in front can put a URI there: SeamShare's own documents are refused, as for a
+        // share, and so are media files SeamShare saved (nothing says who put it there).
+        val own = refusedFromOutside(context, caller = null)
         if (own(uri)) return Card.None
         val mime = try {
             context.contentResolver.getType(uri)
@@ -108,6 +110,30 @@ object CardSource {
         return { uri -> servingAuthority(uri.authority)?.let { known.getOrPut(it) { isOwnAuthority(context, it) } } ?: false }
     }
 
+    /**
+     * What a share or the clipboard may not hand SeamShare: its own documents ([ownDocuments]),
+     * and media files the sender could not read itself ([mediaUriAllowed]; [caller] says whether
+     * it can, when Android tells; otherwise media files SeamShare itself saved are refused).
+     */
+    private fun refusedFromOutside(context: Context, caller: CallerAccess?): (Uri) -> Boolean {
+        val own = ownDocuments(context)
+        return { uri ->
+            own(uri) || (isMediaStoreUri(uri.authority) && !mediaUriAllowed(caller?.canRead(uri), { mediaOwner(context, uri) }, context.packageName))
+        }
+    }
+
+    /** The app that owns MediaStore item [uri]; SeamShare's own package when that cannot be told (refused). */
+    private fun mediaOwner(context: Context, uri: Uri): String? =
+        try {
+            context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.OWNER_PACKAGE_NAME), null, null, null)?.use { c ->
+                if (!c.moveToFirst()) return context.packageName
+                val i = c.getColumnIndex(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
+                if (i < 0 || c.isNull(i)) null else c.getString(i)
+            } ?: context.packageName
+        } catch (e: RuntimeException) { // SecurityException: it could not be read anyway
+            context.packageName
+        }
+
     private fun isOwnAuthority(context: Context, authority: String): Boolean =
         try {
             context.packageManager.resolveContentProvider(authority, 0)?.packageName == context.packageName
@@ -117,11 +143,13 @@ object CardSource {
 
     /**
      * `ACTION_SEND` (a `content:` stream, else the text), `ACTION_SEND_MULTIPLE` (streams) and
-     * `PROCESS_TEXT`; anything else is [Card.None]. SeamShare's own documents are refused.
+     * `PROCESS_TEXT`; anything else is [Card.None]. SeamShare's own documents are refused, and so
+     * are media files the sender could not read itself ([caller]: what Android says about the
+     * sender, if anything; see [refusedFromOutside]).
      */
-    fun fromShareIntent(context: Context, intent: Intent): Card =
+    fun fromShareIntent(context: Context, intent: Intent, caller: CallerAccess? = null): Card =
         try {
-            val own = ownDocuments(context)
+            val own = refusedFromOutside(context, caller)
             when (intent.action) {
                 Intent.ACTION_SEND -> {
                     // A refused stream is as if there were none: the text, if any, is shared instead.
@@ -189,6 +217,27 @@ object CardSource {
 
     private const val TAG = "SeamStage"
 }
+
+/**
+ * Whether the app that launched the Stage could read a URI itself: true or false when Android
+ * can tell (see [dev.seamshare.stage.StageActivity]), null when it cannot.
+ */
+fun interface CallerAccess {
+    fun canRead(uri: Uri): Boolean?
+}
+
+/** Whether [authority] (as in a `content:` URI) is MediaStore's, `userId@` prefix or not. */
+internal fun isMediaStoreUri(authority: String?): Boolean = servingAuthority(authority) == MediaStore.AUTHORITY
+
+/**
+ * Whether a MediaStore URI handed over by a share or the clipboard may be read (a confused
+ * deputy otherwise: an app with no access to a photo could have SeamShare, which owns the files
+ * it received, read it out). When the sender's own access is known ([callerCanRead]) that
+ * decides; otherwise a file owned by SeamShare itself ([ownerPackage] == [ownPackage]) is
+ * refused and any other is read (SeamShare can read it only with a grant from the sender).
+ */
+internal fun mediaUriAllowed(callerCanRead: Boolean?, ownerPackage: () -> String?, ownPackage: String): Boolean =
+    callerCanRead ?: (ownerPackage() != ownPackage)
 
 /** Most items one card takes from a share or a pick. */
 const val MAX_SHARE_ITEMS = 100

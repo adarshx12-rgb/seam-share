@@ -52,8 +52,14 @@ interface StageDeps {
     /** Adds a Shelf row. */
     suspend fun record(item: ShelfItem)
 
-    /** The Shelf, newest first, re-emitted on each change. */
+    /** The Shelf, newest first, re-emitted on each change; each text only its start. */
     val shelf: Flow<List<ShelfItem>>
+
+    /** Shelf row [rowId]'s whole text, or null. */
+    suspend fun shelfText(rowId: Long): String?
+
+    /** Whether the stored document [uri] still opens. Blocking I/O. */
+    fun uriOpens(uri: String): Boolean
 
     /** Removes a Shelf row only: never the file it names. */
     suspend fun deleteShelfRow(rowId: Long)
@@ -105,6 +111,15 @@ class GraphStageDeps(context: Context) : StageDeps {
     override val shelf: Flow<List<ShelfItem>> = graph.shelf.observe()
 
     override suspend fun deleteShelfRow(rowId: Long) = graph.shelf.delete(rowId)
+
+    override suspend fun shelfText(rowId: Long): String? = graph.shelf.fullText(rowId)
+
+    override fun uriOpens(uri: String): Boolean =
+        try {
+            app.contentResolver.openAssetFileDescriptor(Uri.parse(uri), "r")?.use { true } ?: false
+        } catch (e: Exception) { // FileNotFoundException, SecurityException (the grant is gone), …
+            false
+        }
 
     override fun cardFromUri(uri: String): Card = CardSource.fromUris(app, listOf(Uri.parse(uri)))
 

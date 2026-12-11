@@ -8,6 +8,7 @@ import android.content.Intent
 import android.util.Log
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,6 +47,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -73,14 +75,18 @@ import java.util.Locale
 private const val TICK_MS = 30_000L
 
 private const val CLIP_LABEL = "SeamShare"
+
+/** Said when the clipboard refused a copy, or the text is gone. */
+internal const val COULDNT_COPY = "Couldn't copy"
 private const val TAG = "SeamStage"
 
 /**
  * The Shelf: the last items sent and received ([items], newest first) in a sheet over the Stage.
- * A tap copies a text or link (a web link can then be opened) or opens a file; a long press (or
- * an accessibility action) offers `Send again` ([onResend]) and `Delete` ([onDelete], the row
- * only). [event] is the outcome of a `Send again` to say here; [onEventShown] takes it.
- * Times are relative to [nowMs]. Nothing from a row is logged.
+ * A tap copies a text or link (its whole text, from [fullText]: the list has only its start; a
+ * web link can then be opened) or opens a file; a long press (or an accessibility action) offers
+ * `Send again` ([onResend]) and `Delete` ([onDelete], the row only). [event] is the outcome of a
+ * `Send again`: `Resent` slides the sheet away, anything else is said here; [onEventShown] takes
+ * it. Times are relative to [nowMs]. Nothing from a row is logged.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -93,8 +99,10 @@ internal fun ShelfSheet(
     onResend: (ShelfItem) -> Unit,
     onDelete: (Long) -> Unit,
     onDismiss: () -> Unit,
+    fullText: suspend (Long) -> String?,
 ) {
     val context = LocalContext.current
+    val sheetState = rememberBottomSheetState(SheetValue.Hidden)
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val now by produceState(nowMs()) {
@@ -131,13 +139,23 @@ internal fun ShelfSheet(
         when (tap) {
             ShelfTap.Nothing -> Unit
             ShelfTap.Open -> open(item)
-            is ShelfTap.Copy -> if (copyToClipboard(context, tap.text)) {
-                if (tap.offerOpen) say(COPIED, "Open") { open(item) } else say(COPIED)
+            is ShelfTap.Copy -> scope.launch {
+                val whole = fullText(item.rowId)
+                if (whole == null || !copyToClipboard(context, whole)) return@launch say(COULDNT_COPY)
+                val full = item.copy(text = whole)
+                if (tap.offerOpen) say(COPIED, "Open") { open(full) } else say(COPIED)
             }
         }
     }
 
     LaunchedEffect(event) {
+        if (event == ShelfEvent.Resent) {
+            // Slides away, as a swipe would; the Stage takes the event once the sheet is closed
+            // (taking it here would restart this effect and stop the slide half-way).
+            sheetState.hide()
+            onDismiss()
+            return@LaunchedEffect
+        }
         val message = event?.message ?: return@LaunchedEffect
         onEventShown()
         say(message)
@@ -145,7 +163,7 @@ internal fun ShelfSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = rememberBottomSheetState(SheetValue.Hidden),
+        sheetState = sheetState,
         containerColor = SHEET_COLOR,
         contentColor = Holo.Cyan,
         dragHandle = { BottomSheetDefaults.DragHandle(color = Holo.Dim) },
@@ -203,15 +221,21 @@ private fun ShelfRowView(
         ShelfTap.Open -> "Open"
         ShelfTap.Nothing -> null
     }
+    // A row a tap does nothing for (a failed arrival) is not offered as clickable: only its long press and actions.
+    val press = if (tapLabel != null) {
+        Modifier.combinedClickable(
+            onClickLabel = tapLabel, onLongClickLabel = "More options",
+            onLongClick = { menu = true }, onClick = { onTap(row.tap) },
+        )
+    } else {
+        Modifier.pointerInput(Unit) { detectTapGestures(onLongPress = { menu = true }) }
+    }
     Box {
         Row(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = 56.dp)
-                .combinedClickable(
-                    onClickLabel = tapLabel, onLongClickLabel = "More options",
-                    onLongClick = { menu = true }, onClick = { onTap(row.tap) },
-                )
+                .then(press)
                 .semantics { customActions = actions }
                 .padding(horizontal = 24.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,

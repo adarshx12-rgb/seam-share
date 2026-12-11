@@ -2,6 +2,7 @@ package dev.seamshare.stage
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
@@ -68,7 +69,10 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -95,6 +99,10 @@ private const val FAILURE_FLASH_MS = 600L
 
 /** How long a pairing outcome shows on the Stage. */
 private const val NOTICE_MS = 4_000L
+
+/** What is left of a notice's [showMs] shown since [sinceMs] (both elapsed-realtime), within 0..[showMs]. */
+internal fun noticeTimeLeft(sinceMs: Long, nowMs: Long, showMs: Long): Long =
+    if (nowMs < sinceMs) showMs else (showMs - (nowMs - sinceMs)).coerceIn(0, showMs)
 
 /** A portal's centre in root pixels, and whether that centre is on screen (not scrolled away). */
 private data class Spot(val centre: Offset, val visible: Boolean)
@@ -129,16 +137,19 @@ fun StageScreen(
     var toolsOpen by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(tools) { if (tools.isEmpty()) toolsOpen = false }
 
-    // A pairing outcome with no branch view to say it in: shown once, for a few seconds.
+    // A pairing outcome with no branch view to say it in, or `Busy`: shown once, for a few
+    // seconds, and still shown after a rotation for what is left of them.
     val notice by vm.notice.collectAsState()
-    var shownNotice by remember { mutableStateOf<String?>(null) }
+    var shownNotice by rememberSaveable { mutableStateOf<String?>(null) }
+    var noticeSince by rememberSaveable { mutableStateOf(0L) }
     LaunchedEffect(notice) {
         shownNotice = notice ?: return@LaunchedEffect
+        noticeSince = SystemClock.elapsedRealtime()
         vm.noticeShown()
     }
-    LaunchedEffect(shownNotice) {
+    LaunchedEffect(shownNotice, noticeSince) {
         if (shownNotice == null) return@LaunchedEffect
-        delay(NOTICE_MS)
+        delay(noticeTimeLeft(noticeSince, SystemClock.elapsedRealtime(), NOTICE_MS))
         shownNotice = null
     }
 
@@ -172,7 +183,7 @@ fun StageScreen(
             } else if (branchOpen) {
                 // While an attempt waits the branch view stays; Back then leaves the Stage.
                 BackHandler(enabled = !waiting) { vm.showBranch(false) }
-                BranchView(strangers, pairing, phase, onTapEnd = { confirmId = it.id }, onClose = { vm.showBranch(false) })
+                BranchView(strangers, pairing, phase, onTapEnd = { confirmId = it.id }, onClose = { vm.showBranch(false) }, preparing = preparing)
             } else {
                 val canSend = card is Card.Ready && !sending && !toolRunning
                 PortalRow(
@@ -205,7 +216,13 @@ fun StageScreen(
                     }
                 }
             }
-            if (!branchOpen) shownNotice?.let { Text(it, color = Holo.Cyan, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
+            // A pairing outcome is said in the branch view itself; `Busy` is said everywhere.
+            shownNotice?.takeIf { !branchOpen || it == BUSY }?.let {
+                Text(
+                    it, color = Holo.Cyan, textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
             if (!sending) toolMessage?.let { Text(it, color = Holo.Cyan, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
             Row(Modifier.fillMaxWidth().swallowTaps(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 val filesOn = !sending && !waiting && !toolRunning
@@ -219,8 +236,9 @@ fun StageScreen(
                         Text("Save", color = if (saveOn) Holo.Cyan else Holo.Dim)
                     }
                 }
-                TextButton(onClick = { onShowShelf(true) }, enabled = !sending && !toolRunning) {
-                    Text("Shelf", color = if (sending || toolRunning) Holo.Dim else Holo.Cyan)
+                val shelfOn = !sending && !toolRunning && !waiting
+                TextButton(onClick = { onShowShelf(true) }, enabled = shelfOn) {
+                    Text("Shelf", color = if (shelfOn) Holo.Cyan else Holo.Dim)
                 }
             }
         }
@@ -230,16 +248,25 @@ fun StageScreen(
     val shelfEvent by vm.shelfEvent.collectAsState()
     LaunchedEffect(shelfEvent, showShelf, sending) {
         if (sending && showShelf) onShowShelf(false)
-        if (shelfEvent == ShelfEvent.Resent) onShowShelf(false)
-        if (shelfEvent == ShelfEvent.Resent || (shelfEvent != null && !showShelf)) vm.shelfEventHandled()
+        // An open sheet takes `Resent` itself, and slides away; with no sheet there is nothing to say.
+        if (shelfEvent != null && !showShelf) vm.shelfEventHandled()
     }
     LaunchedEffect(toolRunning, showShelf) { if (toolRunning && showShelf) onShowShelf(false) }
+    // A launch turned down while busy asked for the Shelf: it opens once the Stage is idle.
+    val shelfWanted by vm.shelfWanted.collectAsState()
+    LaunchedEffect(shelfWanted, sending, waiting, toolRunning) {
+        if (shelfWanted && !sending && !waiting && !toolRunning) {
+            vm.shelfRequestHandled()
+            onShowShelf(true)
+        }
+    }
     if (showShelf && !sending) {
         val shelf by vm.shelf.collectAsState()
         val loaded by vm.shelfLoaded.collectAsState()
         ShelfSheet(
             shelf, loaded, shelfEvent, onEventShown = vm::shelfEventHandled, nowMs = vm::nowMs,
             onResend = vm::resend, onDelete = vm::deleteFromShelf, onDismiss = { onShowShelf(false) },
+            fullText = vm::shelfText,
         )
     }
 

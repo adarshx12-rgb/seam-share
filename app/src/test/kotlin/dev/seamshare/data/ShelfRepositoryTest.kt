@@ -63,4 +63,22 @@ class ShelfRepositoryTest {
         val id = repo.add(sent)
         assertEquals(listOf(sent.copy(rowId = id)), repo.observe().first())
     }
+
+    @Test
+    fun theListLoadsOnlyTheStartOfATextAndTheWholeTextComesByRowId() = runBlocking {
+        val long = "\u00e9".repeat(SHELF_LIST_TEXT_CHARS) + "tail" // non-ASCII: the cut counts characters
+        val id = repo.add(item().copy(kind = Kind.TEXT, name = "Text", mime = "text/plain", text = long))
+        val listed = repo.observe().first().single()
+        assertEquals(long.take(SHELF_LIST_TEXT_CHARS), listed.text)
+        assertEquals(long, repo.fullText(id))
+        assertEquals(null, repo.fullText(id + 1))
+    }
+
+    @Test
+    fun deletingOneRowLeavesTheOthers() = runBlocking {
+        val gone = repo.add(item(atMs = 1))
+        val kept = repo.add(item(atMs = 2))
+        repo.delete(gone)
+        assertEquals(listOf(kept), repo.observe().first().map { it.rowId })
+    }
 }

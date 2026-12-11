@@ -61,9 +61,11 @@ internal fun BranchView(
     phase: SendPhase,
     onTapEnd: (NearbyDevice) -> Unit,
     onClose: () -> Unit,
+    /** A card is being prepared: no attempt may start until it is ready. */
+    preparing: Boolean = false,
 ) {
     val waitingOn = (pairing as? Pairing.Waiting)?.device?.id
-    val enabled = waitingOn == null && phase == SendPhase.Idle
+    val enabled = waitingOn == null && phase == SendPhase.Idle && !preparing
     // Taps between the ends are not scrim taps: they must not close the Stage. Swallowed without
     // making the fan a (nameless) button for accessibility services.
     Column(Modifier.fillMaxWidth().pointerInput(Unit) { detectTapGestures { } }) {

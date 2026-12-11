@@ -72,6 +72,14 @@ class FakeStageDeps : StageDeps {
     }
     override fun cardFromUri(uri: String): Card = cardsFor[uri]?.invoke() ?: Card.Unreadable("Couldn't read that file")
 
+    /** Whole texts by row id; a row not here has the text the list shows. */
+    val fullTexts: MutableMap<Long, String> = Collections.synchronizedMap(HashMap())
+    override suspend fun shelfText(rowId: Long): String? = fullTexts[rowId] ?: shelfFlow.value.firstOrNull { it.rowId == rowId }?.text
+
+    /** URIs that still open; by default those with a card in [cardsFor]. */
+    val opening: MutableSet<String> = Collections.synchronizedSet(HashSet())
+    override fun uriOpens(uri: String): Boolean = uri in opening || uri in cardsFor
+
     // --- tools ---
 
     /** What [runTool] does: by default it hands back the items unchanged. */

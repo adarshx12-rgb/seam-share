@@ -83,9 +83,23 @@ interface ShelfDao {
     @Query("DELETE FROM shelf WHERE rowId = :rowId")
     suspend fun delete(rowId: Long)
 
-    @Query("SELECT * FROM shelf ORDER BY atMs DESC, rowId DESC")
+    /**
+     * The rows, newest first, each text cut to its first [SHELF_LIST_TEXT_CHARS] characters: a
+     * text may be a megabyte, and the list needs only its first line. See [fullText].
+     */
+    @Query(
+        "SELECT rowId, direction, peerId, peerName, kind, name, size, mime, substr(text, 1, $SHELF_LIST_TEXT_CHARS) AS text, " +
+            "uri, state, atMs FROM shelf ORDER BY atMs DESC, rowId DESC",
+    )
     fun observe(): Flow<List<ShelfEntity>>
+
+    /** Row [rowId]'s whole text; null if it has none or the row is gone. */
+    @Query("SELECT text FROM shelf WHERE rowId = :rowId")
+    suspend fun fullText(rowId: Long): String?
 }
+
+/** How much of a text the Shelf list loads, in characters. */
+const val SHELF_LIST_TEXT_CHARS = 4_096
 
 @Database(entities = [PeerEntity::class, ShelfEntity::class], version = 1)
 abstract class SeamDb : RoomDatabase() {

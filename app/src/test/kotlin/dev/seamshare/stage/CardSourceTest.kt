@@ -414,4 +414,29 @@ class FakeDocs : ContentProvider() {
         @Volatile
         var closed = false
     }
+
+    // --- media files handed over by a share or the clipboard (a confused deputy) ---
+
+    @Test
+    fun onlyMediaStoreUrisAreCheckedForTheSendersAccess() {
+        assertTrue(isMediaStoreUri("media"))
+        assertTrue(isMediaStoreUri("0@media")) // as ContentResolver reads it
+        assertFalse(isMediaStoreUri("com.android.providers.downloads.documents"))
+        assertFalse(isMediaStoreUri("media.example"))
+        assertFalse(isMediaStoreUri(null))
+    }
+
+    @Test
+    fun whenAndroidSaysWhetherTheSenderCanReadItThatDecides() {
+        val ownerNeverAsked = { error("the owner is not looked up") }
+        assertTrue(mediaUriAllowed(callerCanRead = true, ownerNeverAsked, "dev.seamshare"))
+        assertFalse(mediaUriAllowed(callerCanRead = false, ownerNeverAsked, "dev.seamshare"))
+    }
+
+    @Test
+    fun otherwiseMediaFilesSeamShareSavedAreRefused() {
+        assertFalse(mediaUriAllowed(callerCanRead = null, { "dev.seamshare" }, "dev.seamshare"))
+        assertTrue(mediaUriAllowed(callerCanRead = null, { "com.google.android.GoogleCamera" }, "dev.seamshare"))
+        assertTrue(mediaUriAllowed(callerCanRead = null, { null }, "dev.seamshare")) // no owner recorded
+    }
 }

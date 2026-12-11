@@ -195,7 +195,14 @@ class ShelfRulesTest {
     fun underAMinuteIsJustNow() {
         assertEquals("just now", ago(0))
         assertEquals("just now", ago(59 * s))
-        assertEquals("just now", ago(-5 * min)) // a clock that moved back
+        assertEquals("just now", ago(-59 * s)) // clocks differ a little
+    }
+
+    @Test
+    fun moreThanAMinuteAheadShowsItsDate() {
+        assertEquals("11 Dec", ago(-5 * min)) // a clock that moved back
+        assertEquals("13 Dec", ago(-48 * h))
+        assertEquals("11 Dec 2027", ago(-365 * 24 * h))
     }
 
     @Test

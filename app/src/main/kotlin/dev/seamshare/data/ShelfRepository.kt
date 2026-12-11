@@ -35,8 +35,14 @@ class ShelfRepository(db: SeamDb, @Suppress("unused") private val clock: Clock) 
     /** Removes the row only; a saved file at its uri is left alone. */
     suspend fun delete(rowId: Long) = dao.delete(rowId)
 
-    /** Newest first. */
+    /**
+     * Newest first, for the list: each [ShelfItem.text] is only its first [SHELF_LIST_TEXT_CHARS]
+     * characters. Copying or sending one again takes the whole text from [fullText].
+     */
     fun observe(): Flow<List<ShelfItem>> = dao.observe().map { list -> list.map { it.toItem() } }
+
+    /** Row [rowId]'s whole text; null if it has none or the row is gone. */
+    suspend fun fullText(rowId: Long): String? = dao.fullText(rowId)
 
     private fun ShelfItem.toEntity() =
         ShelfEntity(0, direction, peerId, peerName, kind, name, size, mime, text, uri, state, atMs)

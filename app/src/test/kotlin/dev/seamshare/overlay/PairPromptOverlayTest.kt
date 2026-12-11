@@ -124,6 +124,8 @@ class PairPromptOverlayTest {
         assertEquals(listOf("Just this once", "Always trust", "Block"), n.actions.map { it.title.toString() })
         n.actions.forEach { assertTrue(shadowOf(it.actionIntent).isImmutable) }
         assertTrue(shadowOf(n.deleteIntent).isImmutable)
+        // Posted again on screen-off or unlock: it must not buzz a second time.
+        assertTrue(n.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
         // Allowing needs the phone unlocked; blocking does not.
         assertTrue(n.actions[0].isAuthenticationRequired)
         assertTrue(n.actions[1].isAuthenticationRequired)

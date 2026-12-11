@@ -22,6 +22,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Before
@@ -442,19 +445,81 @@ class StageViewModelTest {
             size = 3, mime = if (text != null) "text/plain" else "image/jpeg", text = text, uri = uri, state = ShelfState.OK, atMs = 1,
         )
 
+    /** Collects [StageViewModel.shelf] as the open sheet does, until the returned job is cancelled. */
+    private fun StageViewModel.watchShelf() = CoroutineScope(Dispatchers.Main.immediate).launch { shelf.collect {} }
+
     @Test
     fun theShelfFollowsTheRepository() {
         val vm = StageViewModel(deps)
+        val sheet = vm.watchShelf()
         val rows = listOf(row(2, Kind.TEXT, text = "b"), row(1, Kind.TEXT, text = "a"))
         deps.shelfFlow.value = rows
         idleUntil { vm.shelf.value == rows }
         assertTrue(vm.shelfLoaded.value)
+        sheet.cancel()
+    }
+
+    @Test
+    fun theShelfIsReadOnlyWhileTheSheetIsOpen() {
+        val vm = StageViewModel(deps)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, deps.shelfFlow.subscriptionCount.value) // the Stage alone never reads it
+        val sheet = vm.watchShelf()
+        deps.shelfFlow.value = listOf(row(1, Kind.TEXT, text = "a"))
+        idleUntil { vm.shelf.value.size == 1 }
+        assertEquals(1, deps.shelfFlow.subscriptionCount.value)
+        sheet.cancel()
+        // Stopping 5 s after the sheet closes is SharingStarted.WhileSubscribed's own behaviour; it is
+        // not asserted here (its timing under the paused looper and the test's IO threads is not exact).
+    }
+
+    @Test
+    fun copyingAndSendingAgainUseTheWholeTextNotTheListsStart() {
+        val whole = "x".repeat(5_000) + " the end"
+        val listed = row(7, Kind.TEXT, text = whole.take(4_096))
+        deps.fullTexts[7] = whole
+        val vm = StageViewModel(deps)
+        assertEquals(whole, runBlocking { vm.shelfText(7) })
+        vm.resend(listed)
+        idleUntil { vm.shelfEvent.value != null }
+        assertEquals(whole, (vm.card.value as Card.Ready).items.single().text)
+    }
+
+    @Test
+    fun aTextRowThatIsGoneSendsNothing() {
+        val vm = StageViewModel(deps)
+        assertNull(runBlocking { vm.shelfText(99) })
+        vm.resend(row(99, Kind.TEXT, text = null))
+        shadowOf(Looper.getMainLooper()).idle()
+        Thread.sleep(50)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertSame(Card.None, vm.card.value)
+        assertFalse(vm.preparing.value)
+    }
+
+    @Test
+    fun aGoneFileLeavesALoadUnderWayAlone() {
+        val vm = StageViewModel(deps)
+        val coming = cardOf(listOf(text("picked")))
+        vm.load {
+            while (!slowGo.get()) Thread.onSpinWait()
+            coming
+        }
+        assertTrue(vm.preparing.value)
+        vm.resend(row(1, Kind.FILE, uri = "content://gone/1", direction = Direction.SENT))
+        idleUntil { vm.shelfEvent.value != null }
+        assertEquals(ShelfEvent.FileGone, vm.shelfEvent.value)
+        assertTrue(vm.preparing.value) // not cancelled
+        slowGo.set(true)
+        idleUntil { vm.card.value === coming }
+        assertFalse(vm.preparing.value)
     }
 
     @Test
     fun sendAgainOfATextMakesItTheCardAndClosesTheSheet() {
         val vm = StageViewModel(deps)
         vm.setCard(cardOf(listOf(text("old"))))
+        deps.fullTexts[1] = "meet at 6"
         vm.resend(row(1, Kind.TEXT, text = "meet at 6"))
         idleUntil { vm.shelfEvent.value != null }
         assertEquals(ShelfEvent.Resent, vm.shelfEvent.value)
@@ -469,6 +534,7 @@ class StageViewModelTest {
     @Test
     fun sendAgainOfALinkIsClassifiedLikeAClipboardRead() {
         val vm = StageViewModel(deps)
+        deps.fullTexts[1] = "https://example.com/a"
         vm.resend(row(1, Kind.LINK, text = "https://example.com/a"))
         idleUntil { vm.shelfEvent.value != null }
         assertEquals(Kind.LINK, (vm.card.value as Card.Ready).items.single().meta.kind)
@@ -524,15 +590,17 @@ class StageViewModelTest {
     }
 
     @Test
-    fun deleteRemovesTheRowOnlyAndNeverTheFile() {
+    fun deleteAsksForTheRowOnlyAndLeavesTheFile() { // the repository's own delete: ShelfRepositoryTest
         val saved = File.createTempFile("shelf", ".jpg").apply { writeBytes(byteArrayOf(1, 2, 3)); deleteOnExit() }
         val photo = row(5, Kind.IMAGE, uri = Uri.fromFile(saved).toString())
         val other = row(4, Kind.TEXT, text = "x")
         deps.shelfFlow.value = listOf(photo, other)
         val vm = StageViewModel(deps)
+        val sheet = vm.watchShelf()
         idleUntil { vm.shelf.value.size == 2 }
         vm.deleteFromShelf(5)
         idleUntil { vm.shelf.value == listOf(other) }
+        sheet.cancel()
         assertEquals(listOf(5L), deps.deleted.toList())
         assertTrue(saved.exists())
         assertEquals(3L, saved.length())
@@ -552,5 +620,47 @@ class StageViewModelTest {
         assertNull(deps.peer("n"))
         assertTrue(deps.sent.isEmpty())
         assertSame(SendPhase.Idle, vm.phase.value)
+    }
+
+    // --- busy: a pairing wait or a tool ---
+
+    @Test
+    fun aLaunchRefusedWhilePairingWaitsSaysBusyAndKeepsTheShelfRequestForLater() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Refused)
+        assertFalse(vm.acceptsLaunch())
+        vm.launchRefused(openShelf = true)
+        assertEquals(BUSY, vm.notice.value)
+        assertEquals("Busy — try again in a moment", BUSY)
+        assertTrue(vm.shelfWanted.value)
+        answer(vm, gate)
+        vm.shelfRequestHandled()
+        assertFalse(vm.shelfWanted.value)
+    }
+
+    @Test
+    fun aLaunchRefusedDuringASendSaysNothing() {
+        val vm = ready(text("one"))
+        val gate = CompletableDeferred<Unit>().also { deps.gate = it }
+        vm.sendTo("b")
+        vm.launchRefused(openShelf = true)
+        assertNull(vm.notice.value)
+        assertFalse(vm.shelfWanted.value)
+        gate.complete(Unit)
+        vm.done()
+    }
+
+    @Test
+    fun noPairingStartsWhileACardIsBeingPrepared() {
+        deps.nearbyFlow.value = listOf(newcomer)
+        val vm = StageViewModel(deps)
+        vm.load {
+            while (!slowGo.get()) Thread.onSpinWait()
+            Card.None
+        }
+        assertTrue(vm.preparing.value)
+        vm.shareWithNew(newcomer)
+        assertSame(Pairing.Idle, vm.pairing.value)
+        slowGo.set(true)
+        idleUntil { !vm.preparing.value }
     }
 }

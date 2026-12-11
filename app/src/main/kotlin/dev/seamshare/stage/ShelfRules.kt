@@ -11,6 +11,7 @@ import dev.seamshare.overlay.linkHost
 import dev.seamshare.ui.displayName
 import dev.seamshare.ui.displayText
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -99,28 +100,29 @@ private const val HOUR_MS = 60 * MINUTE_MS
 private const val DAY_MS = 24 * HOUR_MS
 
 /**
- * When [atMs] was, against [nowMs]: `just now` under a minute (or in the future), `N min ago`,
- * `N h ago` under a day, `yesterday` on the day before in [zone], else a short date (with the
- * year when it is not this year's).
+ * When [atMs] was, against [nowMs]: `just now` under a minute (or up to a minute ahead, clocks
+ * differ a little), `N min ago`, `N h ago` under a day, `yesterday` on the day before in [zone],
+ * else a short date (with the year when it is not this year's). A time more than a minute ahead
+ * (the clock was changed) shows its date too, never `just now`.
  */
 internal fun relativeTime(atMs: Long, nowMs: Long, zone: ZoneId, locale: Locale): String {
     val ago = nowMs - atMs
+    val day = Instant.ofEpochMilli(atMs).atZone(zone).toLocalDate()
+    val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
     return when {
+        ago < -MINUTE_MS -> shortDate(day, today, locale)
         ago < MINUTE_MS -> "just now"
         ago < HOUR_MS -> "${ago / MINUTE_MS} min ago"
         ago < DAY_MS -> "${ago / HOUR_MS} h ago"
-        else -> {
-            val day = Instant.ofEpochMilli(atMs).atZone(zone).toLocalDate()
-            val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
-            when {
-                !day.isBefore(today) -> "${ago / HOUR_MS} h ago" // a 25-hour day (the clocks went back)
-                day == today.minusDays(1) -> "yesterday"
-                day.year == today.year -> DateTimeFormatter.ofPattern("d MMM", locale).format(day)
-                else -> DateTimeFormatter.ofPattern("d MMM yyyy", locale).format(day)
-            }
-        }
+        !day.isBefore(today) -> "${ago / HOUR_MS} h ago" // a 25-hour day (the clocks went back)
+        day == today.minusDays(1) -> "yesterday"
+        else -> shortDate(day, today, locale)
     }
 }
+
+/** `d MMM`, with the year when [day] is not in [today]'s year. */
+private fun shortDate(day: LocalDate, today: LocalDate, locale: Locale): String =
+    DateTimeFormatter.ofPattern(if (day.year == today.year) "d MMM" else "d MMM yyyy", locale).format(day)
 
 /**
  * Whether the Shelf is open when the Stage is created: a restored Stage keeps what the user left

@@ -94,20 +94,24 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         combine(deps.nearby, deps.known, ::strangersOf)
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    private val _branchOpen = MutableStateFlow(false)
+    private val pairingCtl = PairingController(
+        deps,
+        card = { _card.value },
+        mayStart = { _phase.value == SendPhase.Idle && !toolsCtl.running && !_preparing.value },
+        stagePresent = { stagePresent },
+        send = { ready, device, secret, once -> send(ready, device.id, device, secret, once) },
+    )
 
     /** True while the branch view replaces the portal row. */
-    val branchOpen: StateFlow<Boolean> = _branchOpen.asStateFlow()
+    val branchOpen: StateFlow<Boolean> get() = pairingCtl.branchOpen
 
-    private val _pairing = MutableStateFlow<Pairing>(Pairing.Idle)
-    val pairing: StateFlow<Pairing> = _pairing.asStateFlow()
-    private var pairJob: Job? = null
+    val pairing: StateFlow<Pairing> get() = pairingCtl.pairing
 
     private val toolsCtl = ToolsController(viewModelScope, deps, { _card.value }, ::idleForTools, ::takeToolResult)
 
     /** What the `Tools` node offers for the card ([availableTools][dev.seamshare.core.availableTools]); none unless the Stage is idle. */
     val tools: StateFlow<List<Tool>> =
-        combine(_card, _phase, _pairing, _preparing, toolsCtl.progress) { card, phase, pairing, preparing, running ->
+        combine(_card, _phase, pairingCtl.pairing, _preparing, toolsCtl.progress) { card, phase, pairing, preparing, running ->
             toolsFor(card, phase == SendPhase.Idle && pairing !is Pairing.Waiting && !preparing && running == null)
         }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -123,7 +127,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     /** `Save`: only for a tool-result card, once (see [ToolsController.save]). */
     fun saveCard() = toolsCtl.save()
 
-    private fun idleForTools(): Boolean = _phase.value == SendPhase.Idle && _pairing.value !is Pairing.Waiting && !_preparing.value
+    private fun idleForTools(): Boolean = _phase.value == SendPhase.Idle && !pairingCtl.waiting && !_preparing.value
 
     /** A tool's result becomes the card; what the old card held is released, except the items the result kept. */
     private fun takeToolResult(result: Card.Ready) {
@@ -138,12 +142,29 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     /** False until the Shelf was first read: the sheet says `Nothing shared yet` only after that. */
     val shelfLoaded: StateFlow<Boolean> = _shelfLoaded.asStateFlow()
 
-    /** The Shelf, newest first; read off the main thread (empty if it cannot be read). */
+    /**
+     * The Shelf, newest first, each text only its start ([dev.seamshare.data.ShelfRepository.observe]);
+     * read off the main thread (empty if it cannot be read), and only while someone collects it
+     * (the open sheet).
+     */
     val shelf: StateFlow<List<ShelfItem>> = deps.shelf
         .catch { e -> Log.w(TAG, "cannot read the Shelf: ${e.javaClass.simpleName}"); emit(emptyList()) }
         .onEach { _shelfLoaded.value = true }
         .flowOn(deps.io)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(SHELF_KEEP_MS), emptyList())
+
+    /** Shelf row [rowId]'s whole text (the list has only its start); null if it is gone or cannot be read. */
+    suspend fun shelfText(rowId: Long): String? =
+        withContext(deps.io) {
+            try {
+                deps.shelfText(rowId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "cannot read a Shelf text: ${e.javaClass.simpleName}")
+                null
+            }
+        }
 
     private val _shelfEvent = MutableStateFlow<ShelfEvent?>(null)
 
@@ -155,25 +176,45 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     }
 
     /**
-     * `Send again`: [item]'s text (classified as a clipboard read is) or its document (built as a
-     * picked one is, so it must still open) becomes the card, and [shelfEvent] says
-     * [ShelfEvent.Resent]. A document that no longer opens leaves the card as it was and says
-     * [ShelfEvent.FileGone]. Ignored once a send has started.
+     * `Send again`: [item]'s whole text (read again by row id, as the list has only its start;
+     * classified as a clipboard read is) or its document (built as a picked one is) becomes the
+     * card, and [shelfEvent] says [ShelfEvent.Resent]. A document is checked first: one that no
+     * longer opens says [ShelfEvent.FileGone] and leaves the card, and any load under way, as
+     * they were. Ignored while the card is fixed (a send, a pairing wait, a tool).
      */
     fun resend(item: ShelfItem) {
         if (cardFixed()) return
         val textual = item.kind == Kind.TEXT || item.kind == Kind.LINK
-        val text = item.text
+        val rowId = item.rowId
         val uri = item.uri
-        load(
-            accept = { card ->
-                val ready = card is Card.Ready
-                if (ready) clipboardWanted = false // chosen: the clipboard read on focus must not replace it
-                if (ready || !textual) _shelfEvent.value = if (ready) ShelfEvent.Resent else ShelfEvent.FileGone
-                ready
-            },
-        ) { if (textual) cardForText(text) else uri?.let(deps::cardFromUri) ?: Card.None }
+        viewModelScope.launch {
+            val text = if (textual) shelfText(rowId) ?: return@launch else null
+            if (!textual && (uri == null || !opens(uri))) {
+                _shelfEvent.value = ShelfEvent.FileGone
+                return@launch
+            }
+            if (cardFixed()) return@launch
+            load(
+                accept = { card ->
+                    val ready = card is Card.Ready
+                    if (ready) clipboardWanted = false // chosen: the clipboard read on focus must not replace it
+                    if (ready || !textual) _shelfEvent.value = if (ready) ShelfEvent.Resent else ShelfEvent.FileGone
+                    ready
+                },
+            ) { if (textual) cardForText(text) else deps.cardFromUri(uri!!) }
+        }
     }
+
+    private suspend fun opens(uri: String): Boolean =
+        withContext(deps.io) {
+            try {
+                deps.uriOpens(uri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+        }
 
     /** Removes the Shelf row [rowId]; the file it names stays. */
     fun deleteFromShelf(rowId: Long) {
@@ -197,23 +238,40 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
 
     /**
      * A launch (a share, the orb) may replace the card: not once a send has started, nor while a
-     * pairing attempt waits for its answer (the card the user confirmed it for stays).
+     * pairing attempt waits for its answer (the card the user confirmed it for stays), nor while
+     * a tool runs.
      */
     fun acceptsLaunch(): Boolean = !cardFixed()
 
-    private fun cardFixed(): Boolean = _phase.value != SendPhase.Idle || _pairing.value is Pairing.Waiting || toolsCtl.running
+    private fun cardFixed(): Boolean = _phase.value != SendPhase.Idle || pairingCtl.waiting || toolsCtl.running
 
-    private val _notice = MutableStateFlow<String?>(null)
+    private val _shelfWanted = MutableStateFlow(false)
 
-    /** A pairing outcome to show once on the Stage itself (the branch view is closed), until [noticeShown]. */
-    val notice: StateFlow<String?> = _notice.asStateFlow()
+    /** A refused launch asked for the Shelf: open it once the Stage is idle, then [shelfRequestHandled]. */
+    val shelfWanted: StateFlow<Boolean> = _shelfWanted.asStateFlow()
 
-    fun noticeShown() {
-        _notice.value = null
+    fun shelfRequestHandled() {
+        _shelfWanted.value = false
     }
 
-    /** The outcome of an attempt that ended while the Stage was away: shown when it comes back. */
-    private var heldNotice: String? = null
+    /**
+     * A launch was turned down ([acceptsLaunch] false). While a pairing attempt waits or a tool
+     * runs the Stage says [BUSY] and remembers a Shelf request ([openShelf]) for when it is idle;
+     * a send under way says nothing (the Stage closes when it ends).
+     */
+    fun launchRefused(openShelf: Boolean) {
+        if (_phase.value != SendPhase.Idle) return
+        pairingCtl.say(BUSY)
+        if (openShelf) _shelfWanted.value = true
+    }
+
+    /**
+     * A one-line notice for the Stage itself: a pairing outcome (when the branch view is closed)
+     * or [BUSY]; until [noticeShown].
+     */
+    val notice: StateFlow<String?> get() = pairingCtl.notice
+
+    fun noticeShown() = pairingCtl.noticeShown()
 
     /** Nothing was asked of this view model yet: a Stage restored after process death starts over. */
     fun isUntouched(): Boolean =
@@ -226,17 +284,13 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
      * Opens or closes the branch view; the last outcome is forgotten either way. While an attempt
      * waits for an answer the view stays open (and its ends disabled) until the answer comes.
      */
-    fun showBranch(open: Boolean) {
-        if (!open && _pairing.value is Pairing.Waiting) return
-        _branchOpen.value = open
-        if (_pairing.value is Pairing.Said) _pairing.value = Pairing.Idle
-    }
+    fun showBranch(open: Boolean) = pairingCtl.showBranch(open)
 
     /** The Stage came back to the screen ([present]) or was left: an answer arriving meanwhile sends nothing. */
     fun setStagePresent(present: Boolean) {
         stagePresent = present
         if (!present) toolsCtl.cancel() // a tool stops when the Stage is left; the card stays
-        if (present) heldNotice?.let { _notice.value = it; heldNotice = null }
+        if (present) pairingCtl.stageBack()
     }
 
     /**
@@ -250,83 +304,9 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
      * outcome reached while the Stage was away is shown once when it returns, with the branch view
      * closed. A store that fails says `Couldn't save <name>` and sends nothing. [pairing] follows
      * it; [onDone] gets the result on the main thread (an answer for another id counts as `Refused`).
+     * Not while a tool runs or a card is being prepared. See [PairingController].
      */
-    fun shareWithNew(device: NearbyDevice, onDone: (PairResult) -> Unit = {}) {
-        if (pairJob?.isActive == true || _phase.value != SendPhase.Idle || toolsCtl.running) return
-        val confirmed = _card.value as? Card.Ready
-        _pairing.value = Pairing.Waiting(device)
-        pairJob = deps.scope.launch {
-            var result: PairResult = PairResult.Unreachable
-            var stored = true
-            try {
-                // The id check first: an answer for someone else is never stored.
-                result = checkedPairResult(pairOrUnreachable(device), device.id)
-                val allowed = result as? PairResult.Allowed
-                if (allowed != null && allowed.always) stored = storeTrusted(allowed)
-            } finally {
-                val r = result
-                val ok = stored
-                main.post { finishPairing(device, r, ok, confirmed, onDone) }
-            }
-        }
-    }
-
-    /**
-     * Main thread: the attempt with [device], confirmed for [confirmed], ended with [result];
-     * [stored] is false if `Always trust` could not be saved.
-     */
-    private fun finishPairing(device: NearbyDevice, result: PairResult, stored: Boolean, confirmed: Card.Ready?, onDone: (PairResult) -> Unit) {
-        if (_pairing.value == Pairing.Waiting(device)) _pairing.value = Pairing.Idle
-        val allowed = (result as? PairResult.Allowed)?.takeIf { stored }
-        val current = _card.value as? Card.Ready
-        // Only the very card the user said `Share` for, and only while the Stage is on screen.
-        val toSend = current?.takeIf { allowed != null && stagePresent && it === confirmed }
-        val name = displayName(device.name)
-        val message = when {
-            !stored -> "Couldn't save $name"
-            allowed != null && toSend == null -> if (allowed.always) "Paired with $name" else "Allowed once"
-            else -> pairMessage(result, device.name, cardReady = current != null)
-        }
-        if (!stagePresent) {
-            _branchOpen.value = false // the Stage comes back to its portals, and says what happened once
-            heldNotice = message
-        } else {
-            if (allowed?.always == true) _branchOpen.value = false // the new portal shows (the send)
-            message?.let {
-                _pairing.value = Pairing.Said(it)
-                if (!_branchOpen.value) _notice.value = it // no branch view to say it in
-            }
-        }
-        if (toSend != null && allowed != null) send(toSend, device.id, device, allowed.secret, once = !allowed.always)
-        onDone(result)
-    }
-
-    private suspend fun pairOrUnreachable(device: NearbyDevice): PairResult =
-        try {
-            deps.pair(device.endpoint)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) { // no client could be had
-            Log.w(TAG, "cannot pair: ${e.javaClass.simpleName}")
-            PairResult.Unreachable
-        }
-
-    /**
-     * Stores an `Always trust` answer, whole or not at all: it cannot be cancelled half-way. False
-     * if storing failed.
-     */
-    private suspend fun storeTrusted(allowed: PairResult.Allowed): Boolean =
-        withContext(NonCancellable + deps.io) {
-            try {
-                deps.trust(allowed.peer.id, allowed.peer.name, allowed.secret)
-                true
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "cannot store a trusted phone: ${e.javaClass.simpleName}")
-                false
-            }
-        }
+    fun shareWithNew(device: NearbyDevice, onDone: (PairResult) -> Unit = {}) = pairingCtl.shareWithNew(device, onDone)
 
     /** Replaces the card; ignored once a send has started or while a tool runs. Releases what the old card held. */
     fun setCard(card: Card) {
@@ -515,8 +495,14 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
 
     private companion object {
         const val TAG = "SeamStage"
+
+        /** How long the Shelf is still read after its sheet closed (a rotation re-subscribes). */
+        const val SHELF_KEEP_MS = 5_000L
     }
 }
+
+/** Said when a launch is turned down while a pairing attempt waits or a tool runs. */
+const val BUSY = "Busy — try again in a moment"
 
 /**
  * Trusted ∩ [nearby], sorted by shown name (ignoring case) then id, with the send's progress on

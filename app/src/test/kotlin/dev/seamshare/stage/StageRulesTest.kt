@@ -182,4 +182,12 @@ class StageRulesTest {
         assertEquals("right", flingTarget(spots, 300f, 1800f, 1200f, -3000f, density))
         assertNull(flingTarget(spots, 300f, 1800f, 0f, -2100f, 0f))
     }
+
+    @Test
+    fun aNoticeKeepsWhatIsLeftOfItsTimeAcrossARotation() {
+        assertEquals(4_000L, noticeTimeLeft(sinceMs = 10_000, nowMs = 10_000, showMs = 4_000))
+        assertEquals(1_500L, noticeTimeLeft(sinceMs = 10_000, nowMs = 12_500, showMs = 4_000))
+        assertEquals(0L, noticeTimeLeft(sinceMs = 10_000, nowMs = 20_000, showMs = 4_000))
+        assertEquals(4_000L, noticeTimeLeft(sinceMs = 10_000, nowMs = 5_000, showMs = 4_000)) // after a reboot
+    }
 }

@@ -74,6 +74,8 @@ class PairPromptOverlay(
     private val throttle: PromptThrottle = sharedThrottle,
     /** The Android version the prompt's form is chosen for (see [promptForm]); a parameter for tests. */
     private val sdk: Int = Build.VERSION.SDK_INT,
+    /** Where the known phones are read; tests run it on the main looper too. */
+    private val io: CoroutineContext = Dispatchers.IO,
 ) : PairPrompter {
     private val app = context.applicationContext
     private val notifications = app.getSystemService(NotificationManager::class.java)
@@ -147,7 +149,7 @@ class PairPromptOverlay(
 
     private suspend fun hintsFor(from: PeerInfo): List<String> =
         try {
-            withContext(Dispatchers.IO) { promptHints(from, trust.all()) }
+            withContext(io) { promptHints(from, trust.all()) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) { // the database failed: ask without the hints
@@ -403,6 +405,7 @@ class PairPromptOverlay(
                     actions.forEach { addAction(it.second) }
                 }
                 .setDeleteIntent(dismiss) // swiped away: no answer
+                .setOnlyAlertOnce(true) // posted again on screen-off or unlock: no second buzz
                 .setVisibility(Notification.VISIBILITY_PUBLIC) // the question is answerable from the lock screen
                 .setTimeoutAfter(timeoutMs) // also gone if this process dies meanwhile
                 .build()

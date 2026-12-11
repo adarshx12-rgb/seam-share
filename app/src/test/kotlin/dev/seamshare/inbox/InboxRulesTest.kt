@@ -44,8 +44,8 @@ class InboxRulesTest {
         assertEquals("Download/SeamShare/", folderFor("text/plain").relativePath)
     }
 
-    private fun item(kind: Kind, text: String? = null, uri: String? = null, mime: String = "text/plain") = ShelfItem(
-        rowId = 1, direction = Direction.RECEIVED, peerId = "p", peerName = "Pixel", kind = kind, name = "n",
+    private fun item(kind: Kind, text: String? = null, uri: String? = null, mime: String = "text/plain", name: String = "n") = ShelfItem(
+        rowId = 1, direction = Direction.RECEIVED, peerId = "p", peerName = "Pixel", kind = kind, name = name,
         size = 1, mime = mime, text = text, uri = uri, state = ShelfState.OK, atMs = 0,
     )
 
@@ -77,7 +77,7 @@ class InboxRulesTest {
     fun filesOpenTheirContentUriWithAReadGrant() {
         val uri = "content://media/external_primary/downloads/42"
         for (kind in listOf(Kind.FILE, Kind.IMAGE, Kind.VIDEO)) {
-            val intent = openIntentFor(item(kind, uri = uri, mime = "application/pdf"))!!
+            val intent = openIntentFor(item(kind, uri = uri, mime = "application/pdf", name = "report.pdf"))!!
             assertEquals(Intent.ACTION_VIEW, intent.action)
             assertEquals(Uri.parse(uri), intent.data)
             assertEquals("application/pdf", intent.type)
@@ -91,5 +91,18 @@ class InboxRulesTest {
         assertNull(openIntentFor(item(Kind.FILE, uri = null)))
         assertNull(openIntentFor(item(Kind.FILE, uri = "file:///sdcard/x")))
         assertNull(openIntentFor(item(Kind.FILE, uri = "content://media/1").copy(state = ShelfState.FAILED)))
+    }
+
+    @Test
+    fun aReceivedFileOpensAsItsSavedNameSaysNotAsTheSenderLabelledIt() {
+        val uri = "content://media/external_primary/downloads/42"
+        // The sender called an installer package a JPEG: it opens as what its saved name says.
+        val sneaky = item(Kind.IMAGE, uri = uri, mime = "image/jpeg", name = "photo.jpg.apk")
+        assertEquals("application/vnd.android.package-archive", openType(sneaky, mapOf("apk" to "application/vnd.android.package-archive")::get))
+        assertEquals("application/pdf", openType(item(Kind.FILE, uri = uri, mime = "image/png", name = "a.PDF"), guess))
+        assertEquals("application/octet-stream", openType(item(Kind.FILE, uri = uri, mime = "image/png", name = "noext"), guess))
+        assertEquals("application/octet-stream", openType(item(Kind.FILE, uri = uri, mime = "image/png", name = "a.weird"), guess))
+        // A sent file keeps the type its own provider gave.
+        assertEquals("image/png", openType(item(Kind.FILE, uri = uri, mime = "image/png", name = "noext").copy(direction = Direction.SENT), guess))
     }
 }
