@@ -134,6 +134,7 @@ fun StageScreen(
     val toolProgress by vm.toolProgress.collectAsState()
     val toolMessage by vm.toolMessage.collectAsState()
     val toolRunning = toolProgress != null
+    val canSave by vm.canSave.collectAsState()
     var toolsOpen by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(tools) { if (tools.isEmpty()) toolsOpen = false }
 
@@ -157,8 +158,10 @@ fun StageScreen(
     var tapped by remember { mutableStateOf<String?>(null) }
 
     val view = LocalView.current
-    DisposableEffect(sending) {
-        view.keepScreenOn = sending
+    // A screen that times out stops the Stage, which would cancel a send's wait or a tool's work.
+    val screenOn = keepsScreenOn(sending, toolRunning)
+    DisposableEffect(screenOn) {
+        view.keepScreenOn = screenOn
         onDispose { view.keepScreenOn = false }
     }
     LaunchedEffect(phase) {
@@ -173,7 +176,7 @@ fun StageScreen(
         Modifier
             .fillMaxSize()
             .background(Holo.Glass) // edge to edge: under the system bars too
-            // While a tool runs a stray tap must not throw its work away (Back still does).
+            // While a tool runs a stray tap must not throw its work away (Back stops the tool).
             .clickable(scrimTaps, indication = null, enabled = !sending && !toolRunning, onClick = onClose),
     ) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
@@ -229,10 +232,10 @@ fun StageScreen(
                 TextButton(onClick = onAddFiles, enabled = filesOn) {
                     Text("+ Files", color = if (filesOn) Holo.Cyan else Holo.Dim)
                 }
-                // Only for a card a tool made; once per result.
+                // Only for a card a tool made; each item once (the save says what is left to save).
                 if ((card as? Card.Ready)?.result != null) {
-                    val saveOn = !sending && !waiting && !toolRunning && toolMessage != SAVED
-                    TextButton(onClick = vm::saveCard, enabled = saveOn) {
+                    val saveOn = !sending && !waiting && !toolRunning && canSave
+                    TextButton(onClick = { vm.saveCard() }, enabled = saveOn) {
                         Text("Save", color = if (saveOn) Holo.Cyan else Holo.Dim)
                     }
                 }
@@ -278,7 +281,15 @@ fun StageScreen(
     if (confirming != null && branchOpen) {
         ShareDialog(confirming, onShare = { confirmId = null; vm.shareWithNew(confirming) }, onCancel = { confirmId = null })
     }
+
+    // Back while a tool runs stops the tool and stays on the Stage with the card as it was (Home
+    // still leaves, which stops it too). Ahead of the activity's own Back (which finishes); the
+    // tools and branch views, which have their own, are closed while a tool runs.
+    BackHandler(enabled = toolRunning) { vm.cancelTool() }
 }
+
+/** The screen stays on while a send or a tool runs: a timeout would stop the Stage, and the tool with it. */
+internal fun keepsScreenOn(sending: Boolean, toolRunning: Boolean): Boolean = sending || toolRunning
 
 @Composable
 private fun ShareDialog(device: NearbyDevice, onShare: () -> Unit, onCancel: () -> Unit) {

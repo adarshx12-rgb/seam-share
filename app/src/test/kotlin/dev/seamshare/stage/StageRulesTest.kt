@@ -23,6 +23,13 @@ class StageRulesTest {
     private fun ready(card: Card) = card as Card.Ready
 
     @Test
+    fun theScreenStaysOnWhileASendOrAToolRuns() {
+        assertEquals(false, keepsScreenOn(sending = false, toolRunning = false))
+        assertEquals(true, keepsScreenOn(sending = true, toolRunning = false))
+        assertEquals(true, keepsScreenOn(sending = false, toolRunning = true))
+    }
+
+    @Test
     fun textIsATextNamedText() {
         val item = ready(cardForText("meet at 6, gate 2")).items.single()
         assertEquals(Kind.TEXT, item.meta.kind)

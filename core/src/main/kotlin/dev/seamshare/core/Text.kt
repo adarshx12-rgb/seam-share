@@ -83,9 +83,14 @@ internal fun fitWithTail(base: String, tail: String): String {
     return longestPrefix(base, MAX_FILE_NAME_CHARS - tail.length, MAX_FILE_NAME_BYTES - utf8Length(tail)) + tail
 }
 
-/** Base names Windows reserves for devices, with or without an extension (compared without case). */
+/**
+ * Base names Windows reserves for devices, with or without an extension (compared without case),
+ * superscript-digit ports and the console's input and output included. ([sanitizeFileName]
+ * already turns `$` and superscript digits into `_`; these are covered for any other caller.)
+ */
 private val WINDOWS_RESERVED: Set<String> =
-    setOf("CON", "PRN", "AUX", "NUL") + (1..9).map { "COM$it" } + (1..9).map { "LPT$it" }
+    setOf("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$") +
+        (listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³").flatMap { listOf("COM$it", "LPT$it") })
 
 /**
  * [name] (already sanitised) with a leading `_` when its base (up to the first dot, trailing

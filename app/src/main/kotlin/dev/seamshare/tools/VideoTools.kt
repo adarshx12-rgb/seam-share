@@ -11,6 +11,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
@@ -42,20 +43,29 @@ private const val POLL_MS = 250L
 /** How long clean-up waits for a cancelled transformer to stop. */
 private const val STOP_WAIT_MS = 5_000L
 
-/** `Compress video`: Media3 [Transformer] to H.264 + AAC in MP4. */
+/**
+ * `Compress video`: Media3 [Transformer] to H.264 + AAC in MP4; HDR input is tone-mapped to SDR
+ * (OpenGL, API 29+). A video the result is not smaller than stays as it was.
+ */
 @OptIn(UnstableApi::class)
 internal object VideoTools {
     suspend fun compress(work: ToolWork, items: List<OutItem>): List<OutItem> {
         val names = uniqueFileNames(items.map { outputName(Tool.COMPRESS_VIDEO, listOf(it.meta.name)) })
         return items.mapIndexed { i, item ->
             work.job.ensureActive()
-            work.ensureRoom()
+            // About as big as its input at most, or it is not kept.
+            work.ensureRoom(item.meta.size)
             work.progress.item(i, items.size)
             val input = work.contentUri(item) ?: Uri.fromFile(work.localFile(item))
             val (w, h) = dimensions(work, input) ?: throw failed(work.tool)
             val out = work.output(names[i])
             transform(work, input, out, videoShortSideTarget(w, h)) { f -> work.progress.item(i, items.size, f) }
-            work.result(out, "video/mp4")
+            if (keepOutput(out.length(), item.meta.size)) {
+                work.result(out, "video/mp4")
+            } else {
+                out.delete()
+                item
+            }
         }
     }
 
@@ -113,7 +123,16 @@ internal object VideoTools {
                             .build()
                         transformer = t
                         val effects = shortSide?.let { Effects(emptyList(), listOf(Presentation.createForShortSide(it))) } ?: Effects.EMPTY
-                        t.start(EditedMediaItem.Builder(MediaItem.fromUri(input)).setEffects(effects).build(), out.absolutePath)
+                        val edited = EditedMediaItem.Builder(MediaItem.fromUri(input)).setEffects(effects).build()
+                        // The tracks are inferred from the input, as start(EditedMediaItem) does; the newer
+                        // factories name the track types, and a video without sound would then fail.
+                        @Suppress("DEPRECATION")
+                        val sequence = EditedMediaItemSequence.Builder(edited).build()
+                        // HDR is tone-mapped to SDR (H.264 output); SDR input is unaffected. If it fails, onError says so.
+                        val composition = Composition.Builder(sequence)
+                            .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+                            .build()
+                        t.start(composition, out.absolutePath)
                         handler.postDelayed(poll, POLL_MS)
                     } catch (e: Exception) {
                         if (cont.isActive) cont.resumeWithException(e)

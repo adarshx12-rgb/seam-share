@@ -35,7 +35,8 @@ data class OutItem(val meta: ItemMeta, val body: ItemBody, val text: String?, va
 /**
  * What the Stage would send. [Ready.label] is shown on the card; [Ready.thumbnail] is set for a
  * single image; [Ready.note] says what was left out; [Ready.result] is set only for a card a tool
- * made (`Save` and the size caption). [Unreadable]: nothing could be read.
+ * made (`Save` and the size caption). [Unreadable]: nothing could (or may) be read; its message
+ * is shown in place of the empty hint.
  */
 sealed interface Card {
     object None : Card
@@ -75,6 +76,7 @@ object CardSource {
         // Any app in front can put a URI there: SeamShare's own documents are refused, as for a
         // share, and so are media files SeamShare saved (nothing says who put it there).
         val own = refusedFromOutside(context, caller = null)
+        // Refused silently: only a share says so (the clipboard shows the empty hint).
         if (own(uri)) return Card.None
         val mime = try {
             context.contentResolver.getType(uri)
@@ -83,21 +85,27 @@ object CardSource {
         }
         if (mime?.startsWith("image/") != true) return Card.None
         // A clipboard image that cannot be read (long gone) is no reason to say so on every open.
-        return cardFromUris(context, listOf(uri), own).takeUnless { it is Card.Unreadable } ?: Card.None
+        return cardFromUris(context, listOf(uri)).takeUnless { it is Card.Unreadable } ?: Card.None
     }
 
     /** Picked documents (the user's own choice); any that cannot be read are left out, and the card says so. */
     fun fromUris(context: Context, uris: List<Uri>): Card = cardFromUris(context, uris)
 
+    /**
+     * The card for [uris]; those [refused] are left out, and the card says so ([withRefused]):
+     * a share must not be silent about a file it was not allowed to take.
+     */
     private fun cardFromUris(context: Context, uris: List<Uri?>, refused: (Uri) -> Boolean = { false }): Card {
         val distinct = uris.filterNotNull().filter(::isContentUri).distinct()
         // The cap first, so at most MAX_SHARE_ITEMS are checked and read.
-        val reads = acceptedUris(distinct).filterNot(refused).map { readUri(context, it) }
-        return cardOf(
+        val (refusedUris, allowed) = acceptedUris(distinct).partition(refused)
+        val reads = allowed.map { readUri(context, it) }
+        val card = cardOf(
             reads.mapNotNull { (it as? Read.Ok)?.item },
             failedNames = reads.mapNotNull { it as? Read.Failed }.map { it.name },
             capped = distinct.size > MAX_SHARE_ITEMS,
         )
+        return withRefused(card, refusedUris.size)
     }
 
     /**
@@ -112,13 +120,17 @@ object CardSource {
 
     /**
      * What a share or the clipboard may not hand SeamShare: its own documents ([ownDocuments]),
-     * and media files the sender could not read itself ([mediaUriAllowed]; [caller] says whether
-     * it can, when Android tells; otherwise media files SeamShare itself saved are refused).
+     * and media files the sender may not read itself ([mediaUriAllowed]: [caller] says what
+     * Android tells of the sender, if anything; media files SeamShare itself saved are refused
+     * unless a full check says the sender can read them).
      */
     private fun refusedFromOutside(context: Context, caller: CallerAccess?): (Uri) -> Boolean {
         val own = ownDocuments(context)
         return { uri ->
-            own(uri) || (isMediaStoreUri(uri.authority) && !mediaUriAllowed(caller?.canRead(uri), { mediaOwner(context, uri) }, context.packageName))
+            own(uri) || (
+                isMediaStoreUri(uri.authority) &&
+                    !mediaUriAllowed(caller?.canRead(uri), caller?.conclusive == true, { mediaOwner(context, uri) }, context.packageName)
+                )
         }
     }
 
@@ -144,18 +156,26 @@ object CardSource {
     /**
      * `ACTION_SEND` (a `content:` stream, else the text), `ACTION_SEND_MULTIPLE` (streams) and
      * `PROCESS_TEXT`; anything else is [Card.None]. SeamShare's own documents are refused, and so
-     * are media files the sender could not read itself ([caller]: what Android says about the
-     * sender, if anything; see [refusedFromOutside]).
+     * are media files the sender may not read itself ([caller]: what Android says about the
+     * sender, if anything; see [refusedFromOutside]). A refusal is said: [REFUSED_SHARE] when
+     * nothing was taken, [SOME_REFUSED] under a card that keeps the rest.
      */
     fun fromShareIntent(context: Context, intent: Intent, caller: CallerAccess? = null): Card =
         try {
             val own = refusedFromOutside(context, caller)
             when (intent.action) {
                 Intent.ACTION_SEND -> {
-                    // A refused stream is as if there were none: the text, if any, is shared instead.
-                    val stream = intent.uriExtra(Intent.EXTRA_STREAM)?.takeIf(::isContentUri)?.takeUnless(own)
-                    if (stream != null) cardFromUris(context, listOf(stream))
-                    else cardForText(intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
+                    val stream = intent.uriExtra(Intent.EXTRA_STREAM)?.takeIf(::isContentUri)
+                    if (stream != null) {
+                        cardFromUris(context, listOf(stream), own).let { card ->
+                            // A refused stream with a text: the text is shared instead, and the card says the file was not taken.
+                            val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+                            if (card == Card.Unreadable(REFUSED_SHARE)) (cardForText(text) as? Card.Ready)?.copy(note = REFUSED_SHARE) ?: card
+                            else card
+                        }
+                    } else {
+                        cardForText(intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
+                    }
                 }
                 Intent.ACTION_SEND_MULTIPLE -> cardFromUris(context, intent.uriListExtra(Intent.EXTRA_STREAM), own)
                 Intent.ACTION_PROCESS_TEXT -> cardForText(intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString())
@@ -219,11 +239,14 @@ object CardSource {
 }
 
 /**
- * Whether the app that launched the Stage could read a URI itself: true or false when Android
- * can tell (see [dev.seamshare.stage.StageActivity]), null when it cannot.
+ * What Android says about the app that launched the Stage (see [dev.seamshare.stage.StageActivity]):
+ * [canRead] is whether it could read a URI itself (null when that cannot be told). [conclusive]
+ * only for Android 15+'s full check (`ComponentCaller.checkContentUriPermission`); Android 14's
+ * `Context.checkUriPermission` by uid is shallow (it may say yes for any MediaStore item), so a
+ * "yes" from it does not settle anything.
  */
-fun interface CallerAccess {
-    fun canRead(uri: Uri): Boolean?
+class CallerAccess(val conclusive: Boolean, private val check: (Uri) -> Boolean?) {
+    fun canRead(uri: Uri): Boolean? = check(uri)
 }
 
 /** Whether [authority] (as in a `content:` URI) is MediaStore's, `userId@` prefix or not. */
@@ -232,12 +255,33 @@ internal fun isMediaStoreUri(authority: String?): Boolean = servingAuthority(aut
 /**
  * Whether a MediaStore URI handed over by a share or the clipboard may be read (a confused
  * deputy otherwise: an app with no access to a photo could have SeamShare, which owns the files
- * it received, read it out). When the sender's own access is known ([callerCanRead]) that
- * decides; otherwise a file owned by SeamShare itself ([ownerPackage] == [ownPackage]) is
- * refused and any other is read (SeamShare can read it only with a grant from the sender).
+ * it received, read it out). The sender's access ([callerCanRead], when Android tells) only ever
+ * tightens: a "no" refuses; a "yes" lets the file through only from a [conclusive] check.
+ * Otherwise a file owned by SeamShare itself ([ownerPackage] == [ownPackage]) is refused and any
+ * other is read (SeamShare can read it only with a grant from the sender).
  */
-internal fun mediaUriAllowed(callerCanRead: Boolean?, ownerPackage: () -> String?, ownPackage: String): Boolean =
-    callerCanRead ?: (ownerPackage() != ownPackage)
+internal fun mediaUriAllowed(callerCanRead: Boolean?, conclusive: Boolean, ownerPackage: () -> String?, ownPackage: String): Boolean =
+    when {
+        callerCanRead == false -> false
+        callerCanRead == true && conclusive -> true
+        else -> ownerPackage() != ownPackage
+    }
+
+/** Said when a share's file may not be taken (SeamShare's own, or one the sender may not read). */
+const val REFUSED_SHARE = "Can't take that file from another app — use + Files"
+
+/** Said under a card when some of a share's files may not be taken. */
+const val SOME_REFUSED = "Some files couldn't be added — use + Files"
+
+/**
+ * [card] after [refused] of its share's files were left out: nothing taken is [REFUSED_SHARE]
+ * (in place of any other reason); a card that keeps the rest says [SOME_REFUSED] in its note.
+ */
+internal fun withRefused(card: Card, refused: Int): Card = when {
+    refused <= 0 -> card
+    card is Card.Ready -> card.copy(note = listOfNotNull(card.note, SOME_REFUSED).joinToString("\n"))
+    else -> Card.Unreadable(REFUSED_SHARE)
+}
 
 /** Most items one card takes from a share or a pick. */
 const val MAX_SHARE_ITEMS = 100

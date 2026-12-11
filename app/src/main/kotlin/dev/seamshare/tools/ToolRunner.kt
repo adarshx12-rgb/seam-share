@@ -21,16 +21,19 @@ import dev.seamshare.stage.kindForMime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.Collections
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /** A tool did not produce its result; [message] is the one line the Stage shows. */
 class ToolFailed(message: String) : Exception(message)
@@ -44,10 +47,10 @@ const val PDF_LOCKED = "PDF is locked"
 /** Shown when no output was smaller than its input: the card stays as it was. */
 const val ALREADY_SMALL = "Already small"
 
-/** Largest total input of one tool run. */
+/** Largest total input of one tool run: as declared, and as actually read ([ReadBudget]). */
 internal const val MAX_TOOL_INPUT_BYTES = 4L shl 30
 
-/** Largest total input of `Merge PDF` and `Shrink PDF`. */
+/** Largest total input of `Merge PDF` and `Shrink PDF` as declared, and largest PDF they actually read. */
 internal const val MAX_PDF_INPUT_BYTES = 200L shl 20
 
 /** Most pages `Merge PDF` writes and `Shrink PDF` reads. */
@@ -72,43 +75,58 @@ class ToolRunner internal constructor(
 
     private val app = context.applicationContext
 
+    init {
+        ToolOutputs.root = toolsRoot(app).absoluteFile
+    }
+
     /**
      * Runs [tool] over [items] on an IO thread and returns the new card's items: an input that is
      * kept as it is (already in the target format, or not made smaller) is returned itself. Throws
      * [ToolFailed] with the text to show; cancellable (checked between items and pages). On
-     * failure or cancellation the whole run folder is deleted, so no partial output is left.
+     * failure or cancellation the whole run folder is deleted, so no partial output is left; so
+     * it is when the cancellation lands just as the result comes back (the caller never gets it).
      * [onProgress] gets 0f..1f across all items, never going down, from background threads.
      */
-    suspend fun run(tool: Tool, items: List<OutItem>, onProgress: (Float) -> Unit): List<OutItem> = withContext(Dispatchers.IO) {
-        val job = coroutineContext.job
+    suspend fun run(tool: Tool, items: List<OutItem>, onProgress: (Float) -> Unit): List<OutItem> {
         val dir = File(toolsRoot(app), UUID.randomUUID().toString())
         ToolOutputs.track(dir)
         var kept = false
+        var handedOver = false
         try {
-            if (!dir.mkdirs()) throw IOException("cannot make the results folder")
-            checkInputCaps(tool, items)
-            val work = ToolWork(app, tool, dir, job, Progress(onProgress), uriFor)
-            val out = when (tool) {
-                Tool.COMPRESS_IMAGES, Tool.TO_JPEG, Tool.TO_PNG -> ImageTools.convertEach(work, items)
-                Tool.TO_PDF -> PdfTools.imagesToPdf(work, items)
-                Tool.MERGE_PDF -> PdfTools.merge(work, items)
-                Tool.SHRINK_PDF -> PdfTools.shrink(work, items)
-                Tool.COMPRESS_VIDEO -> VideoTools.compress(work, items)
-                Tool.ZIP -> listOf(zip(work, items))
+            val out = withContext(Dispatchers.IO) {
+                val job = coroutineContext.job
+                try {
+                    if (!dir.mkdirs()) throw IOException("cannot make the results folder")
+                    checkInputCaps(tool, items)
+                    val work = ToolWork(app, tool, dir, job, Progress(onProgress), uriFor)
+                    val out = when (tool) {
+                        Tool.COMPRESS_IMAGES, Tool.TO_JPEG, Tool.TO_PNG -> ImageTools.convertEach(work, items)
+                        Tool.TO_PDF -> PdfTools.imagesToPdf(work, items)
+                        Tool.MERGE_PDF -> PdfTools.merge(work, items)
+                        Tool.SHRINK_PDF -> PdfTools.shrink(work, items)
+                        Tool.COMPRESS_VIDEO -> VideoTools.compress(work, items)
+                        Tool.ZIP -> listOf(zip(work, items))
+                    }
+                    job.ensureActive()
+                    work.clearScratch()
+                    work.progress.report(1f)
+                    kept = out.any { o -> items.none { it === o } }
+                    out
+                } catch (e: Throwable) {
+                    if (e is CancellationException || !job.isActive) throw (e as? CancellationException ?: CancellationException("cancelled").apply { initCause(e) })
+                    if (e !is Exception && e !is OutOfMemoryError) throw e
+                    // Only the type: a message may name the file.
+                    Log.w(TAG, "${tool.name} failed: ${e.javaClass.simpleName}")
+                    throw ToolFailed(failureText(tool, e)).apply { if (e !== this) initCause(e) }
+                }
             }
-            job.ensureActive()
-            work.clearScratch()
-            work.progress.report(1f)
-            kept = out.any { o -> items.none { it === o } }
-            out
-        } catch (e: Throwable) {
-            if (e is CancellationException || !job.isActive) throw (e as? CancellationException ?: CancellationException("cancelled").apply { initCause(e) })
-            if (e !is Exception && e !is OutOfMemoryError) throw e
-            // Only the type: a message may name the file.
-            Log.w(TAG, "${tool.name} failed: ${e.javaClass.simpleName}")
-            throw ToolFailed(failureText(tool, e)).apply { if (e !== this) initCause(e) }
+            // No suspension from here to the caller: the result is in its hands.
+            handedOver = true
+            return out
         } finally {
-            if (!kept) ToolOutputs.release(dir)
+            // Nothing new was made, the run failed, or a cancellation landed as the result came
+            // back (withContext then throws instead of returning it): the folder goes.
+            if (!handedOver || !kept) withContext(NonCancellable + Dispatchers.IO) { ToolOutputs.release(dir) }
         }
     }
 
@@ -119,10 +137,12 @@ class ToolRunner internal constructor(
 
     private fun zip(work: ToolWork, items: List<OutItem>): OutItem {
         val total = items.sumOf { it.meta.size }.coerceAtLeast(1)
+        // An archive is about as big as what goes in (most of a phone's files are stored as they are).
+        work.ensureRoom(total)
         val out = work.output(outputName(Tool.ZIP, items.map { it.meta.name }))
         var nextRoomCheck = 0L
         out.outputStream().use { stream ->
-            zipTo(stream, items.map { item -> ZipSource(item.meta.name) { openItem(item) } }) { read ->
+            zipTo(stream, items.map { item -> ZipSource(item.meta.name) { work.open(item) } }) { read ->
                 work.job.ensureActive() // throws CancellationException: zipTo stops and closes its source
                 if (read >= nextRoomCheck) {
                     work.ensureRoom()
@@ -153,7 +173,7 @@ internal fun openItem(item: OutItem): InputStream = when (val body = item.body) 
 
 /**
  * One run of a tool: its results folder [dir] (scratch files go in [scratch]), its [job] (checked
- * between items and pages) and its [progress].
+ * between items and pages), its [progress], and the [budget] of bytes it may read from its inputs.
  */
 internal class ToolWork(
     val app: Context,
@@ -164,6 +184,9 @@ internal class ToolWork(
     private val uriFor: (Context, File) -> Uri,
 ) {
     val scratch = File(dir, ".scratch")
+
+    /** What the run's inputs may still give, as actually read: providers may say a wrong size. */
+    val budget = ReadBudget(MAX_TOOL_INPUT_BYTES)
 
     /** A new output file named [name] in the results folder. */
     fun output(name: String): File = File(dir, name)
@@ -178,9 +201,9 @@ internal class ToolWork(
         scratch.deleteRecursively()
     }
 
-    /** Throws if less than the reserve ([MIN_FREE_BYTES]) is free. */
-    fun ensureRoom() {
-        if (OutgoingCache.freeSpace(dir) < MIN_FREE_BYTES) throw IOException("not enough free space")
+    /** Throws unless [bytes] (an output about to be written; 0 for none) fit with the reserve ([MIN_FREE_BYTES]) still free. */
+    fun ensureRoom(bytes: Long = 0) {
+        if (OutgoingCache.freeSpace(dir) - MIN_FREE_BYTES < bytes.coerceAtLeast(0)) throw IOException("not enough free space")
     }
 
     /** The card item for the finished output [file] of type [mime]. */
@@ -189,19 +212,30 @@ internal class ToolWork(
         return OutItem(ItemMeta(kindForMime(mime), file.name, file.length(), mime), ItemBody.Stream(ToolFile(file)), null, uri.toString())
     }
 
+    /** [item]'s bytes, failing ([InputTooBigException]) past [maxBytes] of it or past the run's [budget]. */
+    fun open(item: OutItem, maxBytes: Long = MAX_TOOL_INPUT_BYTES): InputStream = CappedInputStream(openItem(item), maxBytes, budget)
+
+    /** A local input file of SeamShare's own (its size is known): counted against the [budget], refused past [maxBytes]. */
+    fun charge(file: File, maxBytes: Long = MAX_TOOL_INPUT_BYTES) {
+        val size = file.length()
+        if (size > maxBytes) throw InputTooBigException()
+        budget.take(size)
+    }
+
     /**
      * [item] as a local file: its own cache file or tool result as it is, anything else copied into
-     * the scratch folder (bounded by [MAX_COPY_BYTES] and the free-space reserve; stops when cancelled).
+     * the scratch folder (at most [maxBytes], counted against the [budget], with the free-space
+     * reserve kept; stops when cancelled).
      */
-    fun localFile(item: OutItem): File {
+    fun localFile(item: OutItem, maxBytes: Long = MAX_COPY_BYTES): File {
         when (val open = (item.body as? ItemBody.Stream)?.open) {
-            is CachedFile -> return open.file
-            is ToolFile -> return open.file
+            is CachedFile -> return open.file.also { charge(it, maxBytes) }
+            is ToolFile -> return open.file.also { charge(it, maxBytes) }
         }
         val copy = scratchFile()
-        openItem(item).use { input ->
+        open(item, maxBytes).use { input ->
             copy.outputStream().use { out ->
-                copyBounded(input, out, MAX_COPY_BYTES) {
+                copyBounded(input, out, maxBytes) {
                     job.ensureActive()
                     OutgoingCache.freeSpace(scratch) - MIN_FREE_BYTES
                 }
@@ -241,6 +275,9 @@ class ToolFile(val file: File) : () -> InputStream {
 internal object ToolOutputs {
     private val live: MutableSet<File> = Collections.synchronizedSet(HashSet())
 
+    /** `cacheDir/tools` (absolute), set by [ToolRunner]: run folders are its children. */
+    @Volatile var root: File? = null
+
     fun track(dir: File) {
         live += dir.absoluteFile
     }
@@ -249,12 +286,55 @@ internal object ToolOutputs {
 
     /** Deletes [file] (a result, or a whole run folder) and its run folder once that is empty. */
     fun release(file: File) {
-        val dir = if (file.parentFile?.parentFile?.name == "tools") file.parentFile!! else file
-        if (dir === file) file.deleteRecursively() else file.delete()
+        val f = file.absoluteFile
+        val parent = f.parentFile
+        val runDir = parent != null && root != null && parent.parentFile == root
+        val dir = if (runDir) parent else f
+        if (runDir) f.delete() else f.deleteRecursively()
         if (dir.listFiles().isNullOrEmpty()) {
             dir.delete()
-            live -= dir.absoluteFile
+            live -= dir
         }
+    }
+}
+
+/** An input gave more bytes than a tool may read. */
+internal class InputTooBigException : IOException("the input is too big")
+
+/** Bytes a run may still read from its inputs, across all of them. Thread-safe. */
+internal class ReadBudget(private val maxBytes: Long) {
+    private val used = AtomicLong()
+
+    /** Counts [bytes] read; throws [InputTooBigException] once more than the budget was read. */
+    fun take(bytes: Long) {
+        if (used.addAndGet(bytes) > maxBytes) throw InputTooBigException()
+    }
+}
+
+/**
+ * [input] counted as it is read: fails with [InputTooBigException] once more than [maxBytes] came
+ * from it, or [budget] is spent. The caps hold whatever size the provider declared.
+ */
+internal class CappedInputStream(input: InputStream, private val maxBytes: Long, private val budget: ReadBudget?) : FilterInputStream(input) {
+    private var count = 0L
+
+    override fun read(): Int = super.read().also { if (it >= 0) counted(1) }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { if (it > 0) counted(it.toLong()) }
+
+    override fun skip(n: Long): Long = super.skip(n).also { if (it > 0) counted(it) }
+
+    // No re-reading: every byte counts once.
+    override fun markSupported(): Boolean = false
+
+    override fun mark(readlimit: Int) {}
+
+    override fun reset() = throw IOException("mark/reset not supported")
+
+    private fun counted(n: Long) {
+        count += n
+        budget?.take(n)
+        if (count > maxBytes) throw InputTooBigException()
     }
 }
 

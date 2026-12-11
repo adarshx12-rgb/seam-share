@@ -100,6 +100,18 @@ class ToolsTest {
     }
 
     @Test
+    fun consoleAndSuperscriptDeviceNamesAreReservedToo() {
+        assertEquals("_CONIN$", avoidReservedName("CONIN$"))
+        assertEquals("_conout\$.txt", avoidReservedName("conout\$.txt"))
+        for (d in listOf("¹", "²", "³")) {
+            assertEquals("_COM$d.txt", avoidReservedName("COM$d.txt"))
+            assertEquals("_lpt$d", avoidReservedName("lpt$d"))
+        }
+        assertEquals("COM⁴.txt", avoidReservedName("COM⁴.txt")) // only ¹ ² ³ are reserved
+        assertEquals("CONINx", avoidReservedName("CONINx"))
+    }
+
+    @Test
     fun namesThatCollideOnWindowsAreNumbered() {
         val dotted = uniqueFileNames(listOf("a.txt", "a.txt.", "a.txt "))
         assertEquals("a.txt", dotted[0])
@@ -221,6 +233,48 @@ class ToolsTest {
         val read = readZip(out.toByteArray())
         assertEquals(sources.map { it.first }, read.map { it.first })
         sources.zip(read).forEach { (expected, actual) -> assertArrayEquals(expected.second, actual.second) }
+    }
+
+    @Test
+    fun zipRoundTripsAlternatingStoredAndDeflatedEntries() {
+        val random = Random(11)
+        val sources = listOf(
+            "a.txt" to "alpha ".repeat(5_000).toByteArray(), // deflated
+            "b.jpg" to random.nextBytes(150_000), // stored
+            "c.txt" to "gamma ".repeat(7_000).toByteArray(), // deflated
+        )
+        val out = ByteArrayOutputStream()
+        zipTo(out, sources.map { (name, bytes) -> ZipSource(name) { ByteArrayInputStream(bytes) } })
+        val bytes = out.toByteArray()
+
+        val read = readZip(bytes)
+        assertEquals(listOf("a.txt", "b.jpg", "c.txt"), read.map { it.first })
+        sources.zip(read).forEach { (expected, actual) -> assertArrayEquals(expected.second, actual.second, expected.first) }
+        // Each entry as the archive itself records it: stored-looking b.jpg kept its size, the texts shrank.
+        val compressed = ZipInputStream(ByteArrayInputStream(bytes)).use { z ->
+            // The sizes are known once an entry was read to its end.
+            generateSequence { z.nextEntry }.map { e -> z.readBytes().let { e } }.associate { it.name to it.compressedSize }
+        }
+        assertTrue(compressed.getValue("a.txt") < 5_000)
+        assertTrue(compressed.getValue("b.jpg") >= 150_000)
+        assertTrue(compressed.getValue("c.txt") < 5_000)
+    }
+
+    @Test
+    fun aSourceGivingNineHundredNinetyNineZeroReadsThenBytesIsFine() {
+        var zeros = 0
+        val hesitant = object : InputStream() {
+            var done = false
+            override fun read(): Int = throw UnsupportedOperationException()
+            override fun read(b: ByteArray, off: Int, len: Int): Int = when {
+                zeros < 999 -> { zeros++; 0 }
+                done -> -1
+                else -> { done = true; b[off] = 42; 1 }
+            }
+        }
+        val out = ByteArrayOutputStream()
+        zipTo(out, listOf(ZipSource("h.bin") { hesitant }))
+        assertArrayEquals(byteArrayOf(42), readZip(out.toByteArray()).single().second)
     }
 
     @Test

@@ -53,6 +53,9 @@ sealed interface SendPhase {
 enum class ShelfEvent(val message: String?) {
     Resent(null),
     FileGone("File no longer available"),
+
+    /** A text's row is gone (deleted meanwhile, or it cannot be read). */
+    RowGone("No longer in the Shelf"),
 }
 
 /** Pairing with a new phone from the branch view: none, waiting for [device]'s answer, or the outcome. */
@@ -124,8 +127,14 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     /** Runs [tool] on the card; on success the result replaces the card (see [ToolsController.apply]). */
     fun applyTool(tool: Tool) = toolsCtl.apply(tool)
 
-    /** `Save`: only for a tool-result card, once (see [ToolsController.save]). */
-    fun saveCard() = toolsCtl.save()
+    /** Stops the tool under way (Back while it runs): the Stage stays, with the card as it was. */
+    fun cancelTool() = toolsCtl.cancel()
+
+    /** `Save`: only for a tool-result card, each item once; returns whether a save started (see [ToolsController.save]). */
+    fun saveCard(): Boolean = toolsCtl.save()
+
+    /** Whether `Save` is offered as enabled: from the save's own state, not from the message shown. */
+    val canSave: StateFlow<Boolean> get() = toolsCtl.canSave
 
     private fun idleForTools(): Boolean = _phase.value == SendPhase.Idle && !pairingCtl.waiting && !_preparing.value
 
@@ -134,7 +143,15 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         val old = _card.value as? Card.Ready
         _card.value = result
         val gone = old?.items.orEmpty().filter { o -> result.items.none { it === o } }
-        if (gone.isNotEmpty()) deps.scope.launch { releaseItems(gone) }
+        if (gone.isNotEmpty()) releaseLater(gone)
+    }
+
+    /**
+     * Releases [items] off the main thread, in [StageDeps.scope] (it outlives the Stage); any that
+     * a save is still copying are released once it is done ([ToolsController.releasable]).
+     */
+    private fun releaseLater(items: List<OutItem>) {
+        deps.scope.launch { deps.release(toolsCtl.releasable(items)) }
     }
 
     private val _shelfLoaded = MutableStateFlow(false)
@@ -149,8 +166,9 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
      */
     val shelf: StateFlow<List<ShelfItem>> = deps.shelf
         .catch { e -> Log.w(TAG, "cannot read the Shelf: ${e.javaClass.simpleName}"); emit(emptyList()) }
-        .onEach { _shelfLoaded.value = true }
         .flowOn(deps.io)
+        // After flowOn, so the sharing (and its stop timer) runs on the main thread, not fused into the IO context.
+        .onEach { _shelfLoaded.value = true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(SHELF_KEEP_MS), emptyList())
 
     /** Shelf row [rowId]'s whole text (the list has only its start); null if it is gone or cannot be read. */
@@ -175,25 +193,38 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         _shelfEvent.value = null
     }
 
+    /** Counts `Send again` taps: only the latest one's lookup goes on to load a card. */
+    private var resendTap = 0
+    private var resendJob: Job? = null
+
     /**
      * `Send again`: [item]'s whole text (read again by row id, as the list has only its start;
      * classified as a clipboard read is) or its document (built as a picked one is) becomes the
      * card, and [shelfEvent] says [ShelfEvent.Resent]. A document is checked first: one that no
-     * longer opens says [ShelfEvent.FileGone] and leaves the card, and any load under way, as
-     * they were. Ignored while the card is fixed (a send, a pairing wait, a tool).
+     * longer opens says [ShelfEvent.FileGone], and a text whose row is gone says
+     * [ShelfEvent.RowGone]; either leaves the card, and any load under way, as they were. Taps
+     * apply in order: a later tap wins over an earlier one still being looked up. Ignored while
+     * the card is fixed (a send, a pairing wait, a tool).
      */
     fun resend(item: ShelfItem) {
         if (cardFixed()) return
+        val tap = ++resendTap
         val textual = item.kind == Kind.TEXT || item.kind == Kind.LINK
         val rowId = item.rowId
         val uri = item.uri
-        viewModelScope.launch {
-            val text = if (textual) shelfText(rowId) ?: return@launch else null
-            if (!textual && (uri == null || !opens(uri))) {
-                _shelfEvent.value = ShelfEvent.FileGone
+        resendJob?.cancel() // an earlier tap still being looked up stops here
+        resendJob = viewModelScope.launch {
+            val text = if (textual) shelfText(rowId) else null
+            if (tap != resendTap) return@launch // a later tap came: it wins
+            if (textual && text == null) {
+                _shelfEvent.value = ShelfEvent.RowGone
                 return@launch
             }
-            if (cardFixed()) return@launch
+            if (!textual && (uri == null || !opens(uri))) {
+                if (tap == resendTap) _shelfEvent.value = ShelfEvent.FileGone
+                return@launch
+            }
+            if (tap != resendTap || cardFixed()) return@launch
             load(
                 accept = { card ->
                     val ready = card is Card.Ready
@@ -247,10 +278,18 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
 
     private val _shelfWanted = MutableStateFlow(false)
 
-    /** A refused launch asked for the Shelf: open it once the Stage is idle, then [shelfRequestHandled]. */
+    /**
+     * A refused launch asked for the Shelf: open it once the Stage is idle, then
+     * [shelfRequestHandled]. Forgotten when the Stage is left and when a later launch is accepted.
+     */
     val shelfWanted: StateFlow<Boolean> = _shelfWanted.asStateFlow()
 
     fun shelfRequestHandled() {
+        _shelfWanted.value = false
+    }
+
+    /** A launch was accepted ([acceptsLaunch]): it says itself whether it wants the Shelf. */
+    fun launchAccepted() {
         _shelfWanted.value = false
     }
 
@@ -289,7 +328,10 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     /** The Stage came back to the screen ([present]) or was left: an answer arriving meanwhile sends nothing. */
     fun setStagePresent(present: Boolean) {
         stagePresent = present
-        if (!present) toolsCtl.cancel() // a tool stops when the Stage is left; the card stays
+        if (!present) {
+            toolsCtl.cancel() // a tool stops when the Stage is left; the card stays
+            _shelfWanted.value = false // a Shelf asked for while busy is not opened on a later return
+        }
         if (present) pairingCtl.stageBack()
     }
 
@@ -395,7 +437,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
                 Log.w(TAG, "the send failed: ${e.javaClass.simpleName}")
             } finally {
                 withContext(NonCancellable) { rows.failTheRest() }
-                releaseItems(ready.items)
+                deps.release(toolsCtl.releasable(ready.items)) // a save still copying a result keeps its files until done
                 main.post { _phase.value = SendPhase.Done(deviceId, anyFailed) }
             }
         }
@@ -490,7 +532,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     /** Closing descriptors and deleting cache files is I/O: done off the main thread. */
     private fun release(card: Card) {
         val ready = card as? Card.Ready ?: return
-        deps.scope.launch { releaseItems(ready.items) }
+        releaseLater(ready.items)
     }
 
     private companion object {

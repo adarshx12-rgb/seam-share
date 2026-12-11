@@ -52,7 +52,13 @@ dependencies {
     implementation(libs.media3.transformer)
     implementation(libs.media3.effect)
     implementation(libs.media3.common)
-    implementation(libs.pdfbox.android)
+    // Without Bouncy Castle: PdfBox needs it only for certificate-locked PDFs; a password-locked
+    // one is still told apart (PdfToolsLockedTest).
+    implementation(libs.pdfbox.android) {
+        exclude(group = "org.bouncycastle", module = "bcprov-jdk15to18")
+        exclude(group = "org.bouncycastle", module = "bcpkix-jdk15to18")
+        exclude(group = "org.bouncycastle", module = "bcutil-jdk15to18")
+    }
 
     testImplementation(libs.junit4)
     testImplementation(libs.androidx.test.core)

@@ -13,7 +13,9 @@ import dev.seamshare.net.NearbyDevice
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import java.util.Collections
@@ -74,7 +76,23 @@ class FakeStageDeps : StageDeps {
 
     /** Whole texts by row id; a row not here has the text the list shows. */
     val fullTexts: MutableMap<Long, String> = Collections.synchronizedMap(HashMap())
-    override suspend fun shelfText(rowId: Long): String? = fullTexts[rowId] ?: shelfFlow.value.firstOrNull { it.rowId == rowId }?.text
+
+    /** Holds the lookup of a row's text until completed. */
+    val textGates: MutableMap<Long, CompletableDeferred<Unit>> = Collections.synchronizedMap(HashMap())
+
+    /** Rows whose text lookup started, and those whose lookup was cancelled while held at its gate. */
+    val startedLookups: MutableList<Long> = Collections.synchronizedList(ArrayList())
+    val cancelledLookups: MutableList<Long> = Collections.synchronizedList(ArrayList())
+    override suspend fun shelfText(rowId: Long): String? {
+        startedLookups += rowId
+        try {
+            textGates[rowId]?.await()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            cancelledLookups += rowId
+            throw e
+        }
+        return fullTexts[rowId] ?: shelfFlow.value.firstOrNull { it.rowId == rowId }?.text
+    }
 
     /** URIs that still open; by default those with a card in [cardsFor]. */
     val opening: MutableSet<String> = Collections.synchronizedSet(HashSet())
@@ -87,17 +105,38 @@ class FakeStageDeps : StageDeps {
     val toolRuns: MutableList<Tool> = Collections.synchronizedList(ArrayList())
     override suspend fun runTool(tool: Tool, items: List<OutItem>, onProgress: (Float) -> Unit): List<OutItem> {
         toolRuns += tool
-        // Off the main thread, as the real runner is: a test's blocking tool must not block the main looper.
-        return withContext(io) { this@FakeStageDeps.tool(tool, items, onProgress) }
+        // As the real runner hands its result over: what it made is released, never lost, when a
+        // cancellation lands as it returns (withContext then throws instead of returning).
+        var made: List<OutItem>? = null
+        var handedOver = false
+        try {
+            // Off the main thread, as the real runner is: a test's blocking tool must not block the main looper.
+            val out = withContext(io) { this@FakeStageDeps.tool(tool, items, onProgress).also { made = it } }
+            handedOver = true
+            return out
+        } finally {
+            val lost = if (handedOver) emptyList() else made.orEmpty().filter { o -> items.none { it === o } }
+            if (lost.isNotEmpty()) withContext(NonCancellable + io) { release(lost) }
+        }
     }
 
     val saved: MutableList<OutItem> = Collections.synchronizedList(ArrayList())
     @Volatile var saveFails = false
+
+    /** Saving this item fails (once set, every time until cleared). */
+    @Volatile var saveFailsOn: OutItem? = null
     var saveGate: java.util.concurrent.CountDownLatch? = null
     override fun saveToDevice(item: OutItem) {
         saveGate?.await()
-        if (saveFails) throw java.io.IOException("MediaStore refused the file")
+        if (saveFails || item === saveFailsOn) throw java.io.IOException("MediaStore refused the file")
         saved += item
+    }
+
+    /** Every [release], in order: the real release runs first, then the items are signalled here. */
+    val releases = Channel<List<OutItem>>(Channel.UNLIMITED)
+    override fun release(items: List<OutItem>) {
+        releaseItems(items)
+        releases.trySend(items)
     }
 
     /** The test's own threads: shut down after each test, so none can outlive a failure. */

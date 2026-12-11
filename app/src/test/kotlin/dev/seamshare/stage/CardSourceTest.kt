@@ -11,6 +11,7 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
 import dev.seamshare.core.ItemBody
@@ -215,8 +216,8 @@ class CardSourceTest {
     fun aUserIdPrefixDoesNotGetPastTheOwnDocumentCheck() {
         val own = ownProvider()
         val prefixed = Uri.parse("content://0@$own/photo")
-        assertSame(Card.None, CardSource.fromShareIntent(context, send(prefixed)))
-        assertSame(Card.None, CardSource.fromShareIntent(context, sendMultiple(listOf(prefixed))))
+        assertEquals(Card.Unreadable(REFUSED_SHARE), CardSource.fromShareIntent(context, send(prefixed)))
+        assertEquals(Card.Unreadable(REFUSED_SHARE), CardSource.fromShareIntent(context, sendMultiple(listOf(prefixed))))
     }
 
     @Test
@@ -239,10 +240,12 @@ class CardSourceTest {
     }
 
     @Test
-    fun aSendOfARefusedStreamFallsBackToItsText() {
+    fun aSendOfARefusedStreamFallsBackToItsTextAndSaysTheFileWasNotTaken() {
         val own = ownProvider()
         val share = send(Uri.parse("content://$own/photo")).putExtra(Intent.EXTRA_TEXT, "meet at 6")
-        assertEquals("meet at 6", (CardSource.fromShareIntent(context, share) as Card.Ready).items.single().text)
+        val card = CardSource.fromShareIntent(context, share) as Card.Ready
+        assertEquals("meet at 6", card.items.single().text)
+        assertEquals(REFUSED_SHARE, card.note)
     }
 
     @Test
@@ -271,13 +274,87 @@ class CardSourceTest {
     }
 
     @Test
-    fun aShareOfSeamSharesOwnDocumentsIsRefusedButAPickIsNot() {
+    fun aShareOfSeamSharesOwnDocumentsIsRefusedAndSaysSoButAPickIsNot() {
         val own = ownProvider()
         val mine = Uri.parse("content://$own/photo")
-        assertSame(Card.None, CardSource.fromShareIntent(context, send(mine)))
-        assertSame(Card.None, CardSource.fromShareIntent(context, sendMultiple(listOf(mine))))
-        assertEquals(1, (CardSource.fromShareIntent(context, sendMultiple(listOf(mine, doc("photo")))) as Card.Ready).items.size)
+        assertEquals(Card.Unreadable("Can't take that file from another app — use + Files"), CardSource.fromShareIntent(context, send(mine)))
+        assertEquals(Card.Unreadable(REFUSED_SHARE), CardSource.fromShareIntent(context, sendMultiple(listOf(mine))))
         assertEquals("photo.jpg", (CardSource.fromUris(context, listOf(mine)) as Card.Ready).items.single().meta.name)
+    }
+
+    @Test
+    fun aShareWithSomeFilesRefusedKeepsTheRestAndSaysSo() {
+        val mine = Uri.parse("content://${ownProvider()}/photo")
+        val card = CardSource.fromShareIntent(context, sendMultiple(listOf(mine, doc("photo")))) as Card.Ready
+        assertEquals(listOf("photo.jpg"), card.items.map { it.meta.name })
+        assertEquals("Some files couldn't be added — use + Files", card.note)
+        // Beside another reason, each on its own line.
+        val both = CardSource.fromShareIntent(context, sendMultiple(listOf(mine, doc("unopenable"), doc("photo")))) as Card.Ready
+        assertEquals("Couldn't read locked.bin\n$SOME_REFUSED", both.note)
+        // Refused and unreadable, with nothing left: the refusal is what is said.
+        assertEquals(Card.Unreadable(REFUSED_SHARE), CardSource.fromShareIntent(context, sendMultiple(listOf(mine, doc("unopenable")))))
+    }
+
+    // --- media files handed over by a share or the clipboard (a confused deputy) ---
+
+    /** [FakeDocs] standing in for MediaStore (`photo` is another app's; `saved` is SeamShare's own). */
+    private fun media(path: String): Uri {
+        Robolectric.setupContentProvider(FakeDocs::class.java, MediaStore.AUTHORITY)
+        return Uri.parse("content://${MediaStore.AUTHORITY}/$path")
+    }
+
+    @Test
+    fun onlyMediaStoreUrisAreCheckedForTheSendersAccess() {
+        assertTrue(isMediaStoreUri("media"))
+        assertTrue(isMediaStoreUri("0@media")) // as ContentResolver reads it
+        assertFalse(isMediaStoreUri("com.android.providers.downloads.documents"))
+        assertFalse(isMediaStoreUri("media.example"))
+        assertFalse(isMediaStoreUri(null))
+    }
+
+    @Test
+    fun aNoFromAndroidAlwaysRefuses() {
+        val ownerNeverAsked = { error("the owner is not looked up") }
+        assertFalse(mediaUriAllowed(callerCanRead = false, conclusive = true, ownerNeverAsked, "dev.seamshare"))
+        assertFalse(mediaUriAllowed(callerCanRead = false, conclusive = false, ownerNeverAsked, "dev.seamshare"))
+    }
+
+    @Test
+    fun aYesFromTheFullCheckDecides() {
+        assertTrue(mediaUriAllowed(callerCanRead = true, conclusive = true, { error("the owner is not looked up") }, "dev.seamshare"))
+    }
+
+    @Test
+    fun aYesFromTheShallowCheckStillRefusesMediaFilesSeamShareSaved() {
+        assertFalse(mediaUriAllowed(callerCanRead = true, conclusive = false, { "dev.seamshare" }, "dev.seamshare"))
+        assertTrue(mediaUriAllowed(callerCanRead = true, conclusive = false, { "com.google.android.GoogleCamera" }, "dev.seamshare"))
+    }
+
+    @Test
+    fun otherwiseMediaFilesSeamShareSavedAreRefused() {
+        assertFalse(mediaUriAllowed(callerCanRead = null, conclusive = false, { "dev.seamshare" }, "dev.seamshare"))
+        assertTrue(mediaUriAllowed(callerCanRead = null, conclusive = false, { "com.google.android.GoogleCamera" }, "dev.seamshare"))
+        assertTrue(mediaUriAllowed(callerCanRead = null, conclusive = false, { null }, "dev.seamshare")) // no owner recorded
+    }
+
+    @Test
+    fun aSharedMediaFileFollowsTheSendersAccess() {
+        val saved = media("saved")
+        val theirs = media("photo")
+        val shallowYes = CallerAccess(conclusive = false) { true }
+        val fullYes = CallerAccess(conclusive = true) { true }
+        val no = CallerAccess(conclusive = true) { false }
+        assertEquals(Card.Unreadable(REFUSED_SHARE), CardSource.fromShareIntent(context, send(saved), shallowYes))
+        assertEquals(Card.Unreadable(REFUSED_SHARE), CardSource.fromShareIntent(context, send(saved), caller = null))
+        assertEquals("received.jpg", (CardSource.fromShareIntent(context, send(saved), fullYes) as Card.Ready).label)
+        assertEquals("photo.jpg", (CardSource.fromShareIntent(context, send(theirs), shallowYes) as Card.Ready).label)
+        assertEquals(Card.Unreadable(REFUSED_SHARE), CardSource.fromShareIntent(context, send(theirs), no))
+    }
+
+    @Test
+    fun aMediaFileSeamShareSavedOnTheClipboardShowsTheEmptyHint() {
+        clipboardUri(media("saved"))
+        assertSame(Card.None, CardSource.fromClipboard(context)) // only a share says it was refused
     }
 
     private fun outgoing(): Set<String> = File(context.cacheDir, "outgoing").list().orEmpty().toSet()
@@ -372,17 +449,19 @@ class BlockingStream : InputStream() {
 
 /**
  * Documents: `photo` (5 bytes), `hostile` (a path in its name), `nosize` (no SIZE), `broken`
- * (query throws), `unopenable`, `gonephoto` (an image that cannot be opened).
+ * (query throws), `unopenable`, `gonephoto` (an image that cannot be opened), `saved` (an image
+ * whose MediaStore owner is SeamShare itself).
  */
 class FakeDocs : ContentProvider() {
-    private data class Doc(val name: String?, val size: Long?, val mime: String, val bytes: ByteArray)
+    private data class Doc(val name: String?, val size: Long?, val mime: String, val bytes: ByteArray, val owner: String? = null, val mine: Boolean = false)
 
     private val docs = mapOf(
-        "photo" to Doc("photo.jpg", 5, "image/jpeg", "hello".toByteArray()),
+        "photo" to Doc("photo.jpg", 5, "image/jpeg", "hello".toByteArray(), owner = "com.example.camera"),
         "hostile" to Doc("../../evil name.pdf", 3, "application/pdf", "pdf".toByteArray()),
         "nosize" to Doc("clip.mp4", null, "video/mp4", "hello video".toByteArray()),
         "unopenable" to Doc("locked.bin", 3, "application/octet-stream", ByteArray(3)),
         "gonephoto" to Doc("gone.jpg", 3, "image/jpeg", ByteArray(3)),
+        "saved" to Doc("received.jpg", 5, "image/jpeg", "hello".toByteArray(), mine = true),
     )
 
     private fun docOf(uri: Uri): Doc? = docs[uri.lastPathSegment]
@@ -392,6 +471,10 @@ class FakeDocs : ContentProvider() {
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, sort: String?): Cursor? {
         if (uri.lastPathSegment == "broken") throw SecurityException("no grant")
         val d = docOf(uri) ?: return null
+        if (projection?.contentEquals(arrayOf(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)) == true) {
+            val owner = if (d.mine) context!!.packageName else d.owner // the app's package (Robolectric's, under test)
+            return MatrixCursor(arrayOf(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)).apply { addRow(arrayOf<Any?>(owner)) }
+        }
         return MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)).apply { addRow(arrayOf<Any?>(d.name, d.size)) }
     }
 
@@ -413,30 +496,5 @@ class FakeDocs : ContentProvider() {
 
         @Volatile
         var closed = false
-    }
-
-    // --- media files handed over by a share or the clipboard (a confused deputy) ---
-
-    @Test
-    fun onlyMediaStoreUrisAreCheckedForTheSendersAccess() {
-        assertTrue(isMediaStoreUri("media"))
-        assertTrue(isMediaStoreUri("0@media")) // as ContentResolver reads it
-        assertFalse(isMediaStoreUri("com.android.providers.downloads.documents"))
-        assertFalse(isMediaStoreUri("media.example"))
-        assertFalse(isMediaStoreUri(null))
-    }
-
-    @Test
-    fun whenAndroidSaysWhetherTheSenderCanReadItThatDecides() {
-        val ownerNeverAsked = { error("the owner is not looked up") }
-        assertTrue(mediaUriAllowed(callerCanRead = true, ownerNeverAsked, "dev.seamshare"))
-        assertFalse(mediaUriAllowed(callerCanRead = false, ownerNeverAsked, "dev.seamshare"))
-    }
-
-    @Test
-    fun otherwiseMediaFilesSeamShareSavedAreRefused() {
-        assertFalse(mediaUriAllowed(callerCanRead = null, { "dev.seamshare" }, "dev.seamshare"))
-        assertTrue(mediaUriAllowed(callerCanRead = null, { "com.google.android.GoogleCamera" }, "dev.seamshare"))
-        assertTrue(mediaUriAllowed(callerCanRead = null, { null }, "dev.seamshare")) // no owner recorded
     }
 }

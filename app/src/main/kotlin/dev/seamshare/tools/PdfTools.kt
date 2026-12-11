@@ -47,16 +47,17 @@ internal fun renderSize(wPt: Float, hPt: Float): Px {
  */
 internal object PdfTools {
     /** `To PDF`: one page per image, in card order. */
-    fun imagesToPdf(work: ToolWork, items: List<OutItem>): List<OutItem> {
+    fun imagesToPdf(work: ToolWork, items: List<OutItem>): List<OutItem> = pdfBox(work.tool) {
         val out = work.output(outputName(Tool.TO_PDF, items.map { it.meta.name }))
         newDocument(work).use { doc ->
             items.forEachIndexed { i, item ->
                 step(work, i, items.size)
                 ImageTools.addImagePage(work, doc, item)
             }
+            work.ensureRoom(items.sumOf { it.meta.size })
             doc.save(out)
         }
-        return listOf(work.result(out, PDF))
+        listOf(work.result(out, PDF))
     }
 
     /**
@@ -64,7 +65,7 @@ internal object PdfTools {
      * all its pages ([PDFMergerUtility.appendDocument]). Sources stay open until the result is
      * saved, as PdfBox needs. A PDF that needs a password fails with [PDF_LOCKED].
      */
-    fun merge(work: ToolWork, items: List<OutItem>): List<OutItem> {
+    fun merge(work: ToolWork, items: List<OutItem>): List<OutItem> = pdfBox(work.tool) {
         val out = work.output(outputName(Tool.MERGE_PDF, items.map { it.meta.name }))
         val sources = ArrayList<PDDocument>()
         try {
@@ -84,6 +85,7 @@ internal object PdfTools {
                     }
                     checkPageCount(pages, work.tool)
                 }
+                work.ensureRoom(items.sumOf { it.meta.size })
                 dest.save(out)
             }
         } finally {
@@ -94,7 +96,7 @@ internal object PdfTools {
                 }
             }
         }
-        return listOf(work.result(out, PDF))
+        listOf(work.result(out, PDF))
     }
 
     /**
@@ -102,9 +104,9 @@ internal object PdfTools {
      * JPEG (quality 70) page of the same size in points. The original stays if the result is not
      * smaller. A PDF that needs a password fails with [PDF_LOCKED].
      */
-    fun shrink(work: ToolWork, items: List<OutItem>): List<OutItem> {
+    fun shrink(work: ToolWork, items: List<OutItem>): List<OutItem> = pdfBox(work.tool) {
         val item = items.single()
-        val input = work.localFile(item)
+        val input = work.localFile(item, MAX_PDF_INPUT_BYTES)
         val out = work.output(outputName(Tool.SHRINK_PDF, listOf(item.meta.name)))
         val descriptor = ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY)
         val renderer = try {
@@ -141,14 +143,16 @@ internal object PdfTools {
                     }
                     addJpegPage(doc, jpeg, widthPt, heightPt)
                 }
+                work.ensureRoom(input.length())
                 doc.save(out)
             }
         }
         if (!keepOutput(out.length(), item.meta.size)) {
             out.delete()
-            return items
+            items
+        } else {
+            listOf(work.result(out, PDF))
         }
-        return listOf(work.result(out, PDF))
     }
 
     private fun step(work: ToolWork, i: Int, count: Int) {
@@ -159,8 +163,8 @@ internal object PdfTools {
 
     private fun load(work: ToolWork, item: OutItem): PDDocument =
         try {
-            // Copied into a scratch file as it loads: no whole PDF in memory.
-            openItem(item).use { PDDocument.load(it, "", memory(work)) }
+            // Copied into a scratch file as it loads (no whole PDF in memory), at most MAX_PDF_INPUT_BYTES of it.
+            work.open(item, MAX_PDF_INPUT_BYTES).use { PDDocument.load(it, "", memory(work)) }
         } catch (e: InvalidPasswordException) {
             throw ToolFailed(PDF_LOCKED)
         }
@@ -181,3 +185,17 @@ internal object PdfTools {
         if (!PDFBoxResourceLoader.isReady()) PDFBoxResourceLoader.init(context.applicationContext)
     }
 }
+
+/**
+ * Runs PdfBox work for [tool]: a [StackOverflowError] (a deeply nested or looping PDF) is the
+ * tool's failure, not a crash; so is a [LinkageError] (Bouncy Castle is left out of the app, so a
+ * PDF locked with a certificate cannot be opened; a password-locked one still says [PDF_LOCKED]).
+ */
+internal inline fun <T> pdfBox(tool: Tool, block: () -> T): T =
+    try {
+        block()
+    } catch (e: StackOverflowError) {
+        throw failed(tool)
+    } catch (e: LinkageError) {
+        throw failed(tool)
+    }

@@ -11,7 +11,9 @@ import dev.seamshare.stage.OutgoingCache
 import dev.seamshare.stage.releaseItems
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -97,6 +99,64 @@ class ToolRunnerTest {
         job.cancel()
         assertThrows(CancellationException::class.java) { runBlocking { withTimeout(5_000) { job.await() } } }
         assertEquals(before, leftovers().toSet())
+    }
+
+    @Test
+    fun aCancellationLandingAsTheResultComesBackDeletesIt() = runBlocking {
+        val before = leftovers().toSet()
+        val liveBefore = ToolOutputs.live()
+        // Declared bigger than it is, so the zip's own progress stays below 1: the 1 reported at
+        // the very end, after the last cancellation check, is where the run is cancelled.
+        val small = OutItem(ItemMeta(Kind.FILE, "a.txt", 1_000, "text/plain"), ItemBody.Stream { ByteArrayInputStream(ByteArray(10)) }, null, null)
+        lateinit var outer: Job
+        var handedOver = false
+        outer = launch(Dispatchers.Default) {
+            runner.run(Tool.ZIP, listOf(small)) { p -> if (p >= 1f) outer.cancel() }
+            handedOver = true
+        }
+        outer.join()
+        assertTrue(outer.isCancelled)
+        assertFalse(handedOver)
+        assertEquals(before, leftovers().toSet()) // the finished archive went with its folder
+        assertEquals(liveBefore, ToolOutputs.live())
+    }
+
+    /** Reads [input] to its end; the number of bytes read. */
+    private fun drain(input: InputStream): Long = input.use { s ->
+        val buffer = ByteArray(16)
+        var total = 0L
+        var n = s.read(buffer)
+        while (n >= 0) {
+            total += n
+            n = s.read(buffer)
+        }
+        total
+    }
+
+    @Test
+    fun readsAreCappedWhateverSizeWasDeclared() {
+        assertThrows(InputTooBigException::class.java) { drain(CappedInputStream(ByteArrayInputStream(ByteArray(100)), 50, null)) }
+        val budget = ReadBudget(150)
+        assertEquals(100L, drain(CappedInputStream(ByteArrayInputStream(ByteArray(100)), 100, budget))) // up to the cap is fine
+        // The run's budget is shared: the second input goes past it.
+        assertThrows(InputTooBigException::class.java) { drain(CappedInputStream(ByteArrayInputStream(ByteArray(100)), 100, budget)) }
+    }
+
+    @Test
+    fun aStackOverflowInPdfBoxIsTheToolsFailure() {
+        val e = assertThrows(ToolFailed::class.java) { pdfBox(Tool.MERGE_PDF) { throw StackOverflowError() } }
+        assertEquals("Couldn't merge pdf", e.message)
+    }
+
+    @Test
+    fun onlyFoldersInTheToolsRootAreRunFolders() {
+        testRunner(context) // sets the root
+        val elsewhere = File(context.cacheDir, "other/tools/run").apply { mkdirs() }
+        val file = File(elsewhere, "a.txt").apply { writeText("x") }
+        ToolOutputs.release(file)
+        assertFalse(file.exists())
+        assertTrue(elsewhere.exists()) // a folder merely named `tools` is not the tools root
+        elsewhere.parentFile!!.parentFile!!.deleteRecursively()
     }
 
     @Test

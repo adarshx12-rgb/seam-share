@@ -110,7 +110,7 @@ class ZipSource(val name: String, val open: () -> InputStream)
  * opened, copied and closed one at a time, in order. [onProgress] gets the running total of bytes
  * read from the sources after each chunk and at least once per entry (so an empty entry is a
  * cancellation point too); throwing from it (for example on cancellation) stops the copy like any
- * other failure. A source whose read keeps returning 0 fails with [IOException]. A stalled `open`
+ * other failure. A source that gives 1,000 consecutive zero reads fails with [IOException]. A stalled `open`
  * or `read` is not interrupted by this function: only closing the source breaks it.
  *
  * [out] is flushed but NOT closed; the caller owns it. If anything throws, the exception propagates,
@@ -137,7 +137,7 @@ fun zipTo(out: OutputStream, entries: List<ZipSource>, onProgress: (bytesRead: L
                     val n = input.read(buffer)
                     if (n < 0) break
                     if (n == 0) {
-                        if (++zeros > MAX_ZERO_READS) throw IOException("the source stopped giving bytes")
+                        if (++zeros >= MAX_ZERO_READS) throw IOException("the source stopped giving bytes")
                         continue
                     }
                     zeros = 0
@@ -159,7 +159,7 @@ fun zipTo(out: OutputStream, entries: List<ZipSource>, onProgress: (bytesRead: L
     zip.close()
 }
 
-/** Reads of 0 bytes in a row after which a source counts as stuck. */
+/** Consecutive zero reads after which a source counts as stuck (the 1,000th fails). */
 private const val MAX_ZERO_READS = 1_000
 
 /** Extensions of files that deflate would not make smaller: stored as they are. */

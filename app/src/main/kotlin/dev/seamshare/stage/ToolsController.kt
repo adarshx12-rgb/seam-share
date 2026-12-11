@@ -12,12 +12,15 @@ import dev.seamshare.tools.failureText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /** `Saved`: a tool result was saved to the phone's storage. */
@@ -28,8 +31,9 @@ const val COULDNT_SAVE = "Couldn't save"
 
 /**
  * The Stage's tools, owned by [StageViewModel]: runs a tool on the card, says how it went, saves
- * a result. Call every method on the main thread; [scope] is the view model's (a tool stops when
- * the Stage is gone), and [StageDeps.io] runs the saves.
+ * a result. Call every method on the main thread (except [releasable]); [scope] is the view
+ * model's (a tool stops when the Stage is gone; it runs on Main.immediate), and [StageDeps.io]
+ * runs the saves.
  *
  * [card] is the card now; [idle] says the Stage takes a tool (nothing sending, no pairing
  * attempt waiting, no card being prepared); [take] puts a result card on the Stage and releases
@@ -60,9 +64,6 @@ internal class ToolsController(
     /** True while a tool runs: the Stage then takes nothing else. */
     val running: Boolean get() = job?.isActive == true
 
-    /** The result card being saved or already saved: `Save` works once per result. */
-    private var savedOrSaving: Card.Ready? = null
-
     /**
      * Runs [tool] on the card, if the Stage is idle, no tool runs and [tool] applies. On success the
      * result becomes the card ([take]); if nothing changed the card stays and it says `Already
@@ -78,6 +79,8 @@ internal class ToolsController(
             var out: List<OutItem>? = null
             var taken = false
             try {
+                // The runner hands its result over cancellation-safely (it deletes what it made if
+                // the cancellation lands as it returns); from here to `take` nothing suspends.
                 out = deps.runTool(tool, ready.items) { p -> report(run, p) }
                 if (card() !== ready) return@launch // cannot happen while it runs; released below
                 when (val outcome = toolOutcome(tool, ready.items, out)) {
@@ -85,6 +88,7 @@ internal class ToolsController(
                     is ToolOutcome.Replaced -> {
                         take(Card.Ready(out, outcome.label, outcome.thumbnail, result = ToolResult(outcome.caption)))
                         taken = true
+                        refreshSave()
                     }
                 }
             } catch (e: CancellationException) {
@@ -94,8 +98,9 @@ internal class ToolsController(
                 _message.value = failureText(tool, e)
             } finally {
                 if (run == runs.get()) _progress.value = null
-                // Results nobody took (cancelled at the last moment): their files go.
-                if (!taken) out?.filter { o -> ready.items.none { it === o } }?.let { scope.launch(deps.io) { releaseItems(it) } }
+                // Results nobody took: their files go, here and now (this scope may be cancelled already).
+                val orphans = if (taken) emptyList() else out?.filter { o -> ready.items.none { it === o } }.orEmpty()
+                if (orphans.isNotEmpty()) withContext(NonCancellable + deps.io) { deps.release(orphans) }
             }
         }
     }
@@ -115,34 +120,118 @@ internal class ToolsController(
     /** The card was replaced: the last message was about another card. */
     fun cardReplaced() {
         _message.value = null
+        refreshSave()
+    }
+
+    // --- Save ---
+
+    private val _canSave = MutableStateFlow(false)
+
+    /** Whether `Save` would save something: a tool-result card with items not yet saved, and no save under way. */
+    val canSave: StateFlow<Boolean> = _canSave.asStateFlow()
+
+    /** The result card [saved] is about; main thread. */
+    private var savedFor: Card.Ready? = null
+
+    /** Items of [savedFor] already saved (by identity); main thread. */
+    private val saved: MutableSet<OutItem> = Collections.newSetFromMap(IdentityHashMap())
+
+    private var saving = false
+
+    /** Items a save is copying: releasing them waits until the copy is done. */
+    private val hold = SaveHold()
+
+    private fun refreshSave() {
+        val ready = card() as? Card.Ready
+        _canSave.value = ready?.result != null && !saving && !(savedFor === ready && saved.containsAll(ready.items))
     }
 
     /**
-     * Copies each item of a tool-result card into its SeamShare folder (off the main thread), once
-     * per result; then says `Saved` or `Couldn't save`. Nothing for any other card, nor while a
-     * tool runs or the Stage is busy.
+     * Copies each item of a tool-result card not yet saved into its SeamShare folder (off the main
+     * thread); then says `Saved` or `Couldn't save`, and after a failure a retry saves only the
+     * items not yet saved. Returns whether a save started: never for any other card, nor while a
+     * save, a tool or a send is under way or starting (the Stage must be idle). While it copies,
+     * the items are not released ([releasable]), whatever becomes of the card.
      */
-    fun save() {
-        val ready = card() as? Card.Ready ?: return
-        if (ready.result == null || savedOrSaving === ready || running || !idle()) return
-        savedOrSaving = ready
+    fun save(): Boolean {
+        val ready = card() as? Card.Ready ?: return false
+        if (ready.result == null || saving || running || !idle()) return false
+        if (savedFor !== ready) {
+            savedFor = ready
+            saved.clear()
+        }
+        val todo = ready.items.filter { it !in saved }
+        if (todo.isEmpty()) return false
+        saving = true
+        refreshSave()
+        // The scope runs on the main thread at once (Main.immediate): the hold starts before this returns.
         scope.launch {
-            val ok = withContext(deps.io) {
-                try {
-                    ready.items.forEach(deps::saveToDevice)
-                    true
-                } catch (e: Exception) { // only the type: a message may name the file
-                    Log.w(TAG, "cannot save a result: ${e.javaClass.simpleName}")
-                    false
+            hold.start(todo)
+            val done: MutableList<OutItem> = Collections.synchronizedList(ArrayList())
+            var ok = false
+            try {
+                ok = withContext(deps.io) {
+                    try {
+                        for (item in todo) {
+                            deps.saveToDevice(item)
+                            done += item
+                        }
+                        true
+                    } catch (e: Exception) { // only the type: a message may name the file
+                        Log.w(TAG, "cannot save a result: ${e.javaClass.simpleName}")
+                        false
+                    }
                 }
+            } finally {
+                // The copy is over (withContext waits for it even when cancelled): what waited is released.
+                val waited = hold.end()
+                if (waited.isNotEmpty()) withContext(NonCancellable + deps.io) { deps.release(waited) }
+                saving = false
+                if (savedFor === ready) synchronized(done) { saved += done }
+                refreshSave()
             }
-            if (!ok && savedOrSaving === ready) savedOrSaving = null // it may be tried again
             if (card() === ready) _message.value = if (ok) SAVED else COULDNT_SAVE
         }
+        return true
     }
+
+    /**
+     * Of [items] to be released, those that may go now; any a save is copying are released when
+     * it is done. Thread-safe.
+     */
+    fun releasable(items: List<OutItem>): List<OutItem> = hold.releasable(items)
 
     private companion object {
         const val TAG = "SeamTools"
+    }
+}
+
+/**
+ * The items a save is copying ([start] to [end]): a release asked for meanwhile waits for the
+ * copy to be done. One save at a time. Thread-safe.
+ */
+internal class SaveHold {
+    private val copying: MutableSet<OutItem> = Collections.newSetFromMap(IdentityHashMap())
+    private val waiting = ArrayList<OutItem>()
+
+    @Synchronized
+    fun start(items: List<OutItem>) {
+        copying += items
+    }
+
+    /** Of [items], those that may be released now; the others are handed back by [end]. */
+    @Synchronized
+    fun releasable(items: List<OutItem>): List<OutItem> {
+        val (held, free) = items.partition { it in copying }
+        waiting += held
+        return free
+    }
+
+    /** The copy is done: the items whose release waited for it. */
+    @Synchronized
+    fun end(): List<OutItem> {
+        copying.clear()
+        return waiting.toList().also { waiting.clear() }
     }
 }
 

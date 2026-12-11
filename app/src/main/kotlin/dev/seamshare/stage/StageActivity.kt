@@ -104,12 +104,14 @@ class StageActivity : ComponentActivity() {
             return
         }
         setIntent(intent)
+        vm.launchAccepted() // a Shelf asked for by an earlier, refused launch is no longer wanted
         showShelf = accept(intent, caller)
     }
 
     /**
      * What Android says about the app that launched the Stage: on Android 15+ whether it could
-     * read a URI itself; on Android 14 the same, if it chose to share its identity; else nothing.
+     * read a URI itself (a full check); on Android 14 a shallow check by uid, if it chose to share
+     * its identity, which can only refuse (see [CallerAccess.conclusive]); else nothing.
      */
     private fun initialCallerAccess(): CallerAccess? = when {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM -> componentCallerAccess(initialCaller)
@@ -120,7 +122,10 @@ class StageActivity : ComponentActivity() {
             } else {
                 val app = applicationContext
                 // The sender's pid is not public; the check goes by uid (only the system's own pid is special).
-                CallerAccess { uri -> app.checkUriPermission(uri, NO_PID, uid, Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED }
+                // Shallow: MediaProvider may answer "granted" for any uid, so the owner rule still applies.
+                CallerAccess(conclusive = false) { uri ->
+                    app.checkUriPermission(uri, NO_PID, uid, Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
+                }
             }
         }
         else -> null
@@ -128,7 +133,7 @@ class StageActivity : ComponentActivity() {
 
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
     private fun componentCallerAccess(caller: ComponentCaller): CallerAccess =
-        CallerAccess { uri ->
+        CallerAccess(conclusive = true) { uri ->
             try {
                 caller.checkContentUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
             } catch (e: RuntimeException) { // a URI the intent did not carry, or the caller is gone: cannot tell

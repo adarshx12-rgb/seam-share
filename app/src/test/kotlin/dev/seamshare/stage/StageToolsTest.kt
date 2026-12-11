@@ -292,28 +292,128 @@ class StageToolsTest {
         assertTrue(deps.toolRuns.isEmpty())
     }
 
+    /** Waits until the fake deps signal a release that [match]es (each signalled release is looked at once). */
+    private fun awaitRelease(match: (List<OutItem>) -> Boolean) {
+        idleUntil { generateSequence { deps.releases.tryReceive().getOrNull() }.any(match) }
+    }
+
     @Test
     fun saveIsOnlyForAToolResultAndOnlyOnce() {
         val vm = vmWith(cached("a.png", 100).first)
-        vm.saveCard()
-        Thread.sleep(50)
-        shadowOf(Looper.getMainLooper()).idle()
-        assertTrue(deps.saved.isEmpty())
+        assertFalse(vm.canSave.value)
+        assertFalse(vm.saveCard()) // not a tool's result: nothing starts
         assertNull(vm.toolMessage.value)
 
         val out = made("a.jpg", 40)
         deps.tool = { _, _, _ -> listOf(out) }
         vm.applyTool(Tool.TO_JPEG)
         vm.finish()
+        assertTrue(vm.canSave.value)
         deps.saveGate = CountDownLatch(1)
-        vm.saveCard()
-        vm.saveCard() // pressed twice while the first save runs
+        assertTrue(vm.saveCard())
+        assertFalse(vm.canSave.value) // disabled while it saves
+        assertFalse(vm.saveCard()) // pressed twice while the first save runs
         deps.saveGate!!.countDown()
         idleUntil { vm.toolMessage.value == "Saved" }
-        vm.saveCard() // and again after `Saved`
-        Thread.sleep(50)
-        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(vm.canSave.value)
+        assertFalse(vm.saveCard()) // and again after `Saved`
         assertEquals(listOf(out), deps.saved.toList())
+    }
+
+    @Test
+    fun aRetryAfterAPartialFailureSavesOnlyWhatIsNotSavedYet() {
+        val vm = vmWith(cached("a.png", 10).first, cached("b.png", 10).first)
+        val a = made("a.jpg", 5)
+        val b = made("b.jpg", 6)
+        deps.tool = { _, _, _ -> listOf(a, b) }
+        vm.applyTool(Tool.TO_JPEG)
+        vm.finish()
+        deps.saveFailsOn = b
+        assertTrue(vm.saveCard())
+        idleUntil { vm.toolMessage.value == "Couldn't save" }
+        assertTrue(vm.canSave.value) // it may be tried again
+        assertEquals(listOf(a), deps.saved.toList())
+        deps.saveFailsOn = null
+        assertTrue(vm.saveCard())
+        idleUntil { vm.toolMessage.value == "Saved" }
+        assertEquals(listOf(a, b), deps.saved.toList()) // `a` once
+        assertFalse(vm.canSave.value)
+    }
+
+    @Test
+    fun saveIsRefusedWhileAToolOrASendRuns() {
+        deps.nearbyFlow.value = listOf(bee)
+        deps.knownFlow.value = listOf(Peer("b", "Bee", PeerStatus.TRUSTED, ByteArray(32) { 7 }))
+        val vm = vmWith(cached("a.png", 100).first)
+        idleUntil { vm.portals.value.isNotEmpty() }
+        deps.tool = { _, _, _ -> listOf(made("a.jpg", 400_000)) }
+        vm.applyTool(Tool.TO_JPEG)
+        vm.finish()
+        val started = CountDownLatch(1)
+        deps.tool = { _, items, _ -> started.countDown(); unblock.await(); items }
+        vm.applyTool(Tool.COMPRESS_IMAGES) // on the result itself
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        assertFalse(vm.saveCard())
+        unblock.countDown()
+        vm.finish()
+        val gate = CompletableDeferred<Unit>().also { deps.gate = it }
+        vm.sendTo("b")
+        assertFalse(vm.saveCard())
+        gate.complete(Unit)
+        idleUntil { vm.phase.value is SendPhase.Done }
+        assertTrue(deps.saved.isEmpty())
+    }
+
+    @Test
+    fun aResultsFilesWaitForASaveThatIsCopyingThem() {
+        val vm = vmWith(cached("a.png", 10).first)
+        val (out, outFile) = cached("a.jpg", 5, "image/jpeg")
+        deps.tool = { _, _, _ -> listOf(out) }
+        vm.applyTool(Tool.TO_JPEG)
+        vm.finish()
+        deps.saveGate = CountDownLatch(1)
+        assertTrue(vm.saveCard())
+        vm.setCard(cardForText("next")) // the result is let go of while it is being saved
+        awaitRelease { it.isEmpty() } // that release was asked for, and held back
+        assertTrue(outFile.exists())
+        deps.saveGate!!.countDown()
+        awaitRelease { out in it } // released once the copy is done
+        assertFalse(outFile.exists())
+        assertEquals(listOf(out), deps.saved.toList())
+    }
+
+    @Test
+    fun backWhileAToolRunsStopsItAndKeepsTheCard() {
+        val (photo, file) = cached("a.png", 100)
+        val vm = vmWith(photo)
+        val before = vm.card.value
+        val started = CountDownLatch(1)
+        deps.tool = { _, _, _ -> started.countDown(); awaitCancellation() }
+        vm.applyTool(Tool.COMPRESS_IMAGES)
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        vm.cancelTool()
+        idleUntil { vm.toolProgress.value == null && vm.tools.value.isNotEmpty() }
+        assertSame(before, vm.card.value)
+        assertTrue(vm.acceptsLaunch()) // the Stage is idle again, still present
+        assertTrue(file.exists())
+    }
+
+    @Test
+    fun aResultCancelledJustAsItComesBackIsReleasedNotLost() {
+        val vm = vmWith(cached("a.png", 100).first)
+        val before = vm.card.value
+        val (out, outFile) = cached("a-small.jpg", 40, "image/jpeg")
+        val made = CountDownLatch(1)
+        val giveBack = CountDownLatch(1)
+        deps.tool = { _, _, _ -> made.countDown(); giveBack.await(); listOf(out) }
+        vm.applyTool(Tool.COMPRESS_IMAGES)
+        assertTrue(made.await(5, TimeUnit.SECONDS))
+        vm.setStagePresent(false) // the cancellation lands while the runner is about to return
+        giveBack.countDown()
+        awaitRelease { out in it }
+        idleUntil { vm.toolProgress.value == null }
+        assertFalse(outFile.exists())
+        assertSame(before, vm.card.value)
     }
 
     @Test
@@ -351,9 +451,8 @@ class StageToolsTest {
         vm.setCard(cardForText("new"))
         assertNull(vm.toolMessage.value) // a message belongs to the card it was about
         assertNull((vm.card.value as Card.Ready).result)
-        vm.saveCard()
-        Thread.sleep(50)
-        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(vm.canSave.value)
+        assertFalse(vm.saveCard()) // nothing starts, so nothing can be saved later
         assertTrue(deps.saved.isEmpty())
     }
 }

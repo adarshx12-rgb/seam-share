@@ -208,21 +208,31 @@ class StageViewModelTest {
         vm.done()
     }
 
+    /** Waits until the fake deps signal a release that [match]es (each signalled release is looked at once). */
+    private fun awaitRelease(match: (List<OutItem>) -> Boolean) {
+        idleUntil { generateSequence { deps.releases.tryReceive().getOrNull() }.any(match) }
+    }
+
     @Test
     fun theNewestLoadWinsAndAStaleCardIsReleased() {
         val vm = StageViewModel(deps)
         val stale = OutgoingCache.copyFrom(context, { ByteArrayInputStream(ByteArray(3)) })!!
-        val staleCard = cardOf(listOf(OutItem(ItemMeta(Kind.FILE, "old", 3, "application/pdf"), ItemBody.Stream(CachedFile(stale)), null, "u")))
+        val staleItem = OutItem(ItemMeta(Kind.FILE, "old", 3, "application/pdf"), ItemBody.Stream(CachedFile(stale)), null, "u")
+        val building = java.util.concurrent.CountDownLatch(1)
         vm.load {
+            building.countDown()
             while (!slowGo.get()) Thread.onSpinWait() // ignores the interrupt: finishes late anyway
-            staleCard
+            cardOf(listOf(staleItem))
         }
+        // A load cancelled before its build started never builds a card: wait until this one is building.
+        assertTrue(building.await(5, TimeUnit.SECONDS))
         assertTrue(vm.preparing.value)
         val fresh = cardOf(listOf(text("new")))
         vm.load { fresh }
         idleUntil { vm.card.value === fresh }
         slowGo.set(true)
-        idleUntil { !stale.exists() }
+        awaitRelease { staleItem in it } // the late card is released, not shown
+        assertFalse(stale.exists())
         assertSame(fresh, vm.card.value)
         assertFalse(vm.preparing.value)
     }
@@ -469,8 +479,14 @@ class StageViewModelTest {
         idleUntil { vm.shelf.value.size == 1 }
         assertEquals(1, deps.shelfFlow.subscriptionCount.value)
         sheet.cancel()
-        // Stopping 5 s after the sheet closes is SharingStarted.WhileSubscribed's own behaviour; it is
-        // not asserted here (its timing under the paused looper and the test's IO threads is not exact).
+        // Still read for 5 s after the sheet closes (a rotation re-subscribes), then no longer. The
+        // main looper's clock drives that timer; the upstream then stops on an IO thread, so that is awaited.
+        val looper = shadowOf(Looper.getMainLooper())
+        looper.idle() // the collector stops now, and the 5 s start from now
+        looper.idleFor(4_900, TimeUnit.MILLISECONDS)
+        assertEquals(1, deps.shelfFlow.subscriptionCount.value)
+        looper.idleFor(200, TimeUnit.MILLISECONDS)
+        idleUntil { deps.shelfFlow.subscriptionCount.value == 0 }
     }
 
     @Test
@@ -486,15 +502,56 @@ class StageViewModelTest {
     }
 
     @Test
-    fun aTextRowThatIsGoneSendsNothing() {
+    fun aTextRowThatIsGoneSaysSoAndSendsNothing() {
         val vm = StageViewModel(deps)
         assertNull(runBlocking { vm.shelfText(99) })
         vm.resend(row(99, Kind.TEXT, text = null))
-        shadowOf(Looper.getMainLooper()).idle()
-        Thread.sleep(50)
-        shadowOf(Looper.getMainLooper()).idle()
+        idleUntil { vm.shelfEvent.value != null } // the resend's end: nothing is loaded after it
+        assertEquals(ShelfEvent.RowGone, vm.shelfEvent.value)
+        assertEquals("No longer in the Shelf", ShelfEvent.RowGone.message)
         assertSame(Card.None, vm.card.value)
         assertFalse(vm.preparing.value)
+    }
+
+    @Test
+    fun twoQuickResendsApplyInTapOrder() {
+        val vm = StageViewModel(deps)
+        deps.fullTexts[1] = "first"
+        deps.fullTexts[2] = "second"
+        val slow = CompletableDeferred<Unit>().also { deps.textGates[1L] = it } // the first tap's lookup is slower
+        vm.resend(row(1, Kind.TEXT, text = "first"))
+        idleUntil { 1L in deps.startedLookups } // held at its gate
+        vm.resend(row(2, Kind.TEXT, text = "second"))
+        idleUntil { vm.shelfEvent.value == ShelfEvent.Resent && 1L in deps.cancelledLookups }
+        assertEquals("second", (vm.card.value as Card.Ready).label)
+        slow.complete(Unit) // too late: the first tap stopped when the second came
+        assertFalse(vm.preparing.value)
+        assertEquals("second", (vm.card.value as Card.Ready).label)
+    }
+
+    @Test
+    fun aShelfAskedForWhileBusyIsForgottenWhenTheStageIsLeftOrALaterLaunchIsAccepted() {
+        val (vm, gate) = waitingForNewcomer(PairResult.Refused)
+        vm.launchRefused(openShelf = true)
+        assertTrue(vm.shelfWanted.value)
+        vm.setStagePresent(false)
+        assertFalse(vm.shelfWanted.value)
+        vm.setStagePresent(true)
+        vm.launchRefused(openShelf = true)
+        assertTrue(vm.shelfWanted.value)
+        answer(vm, gate)
+        assertTrue(vm.acceptsLaunch())
+        vm.launchAccepted()
+        assertFalse(vm.shelfWanted.value)
+    }
+
+    @Test
+    fun aRefusedShareIsSaidOnTheEmptyStage() {
+        val vm = StageViewModel(deps)
+        vm.load { Card.Unreadable(REFUSED_SHARE) }
+        idleUntil { !vm.preparing.value }
+        assertEquals(Card.Unreadable("Can't take that file from another app — use + Files"), vm.card.value)
+        assertTrue(vm.tools.value.isEmpty())
     }
 
     @Test

@@ -69,11 +69,18 @@ interface StageDeps {
 
     fun nowMs(): Long
 
-    /** Runs [tool] over [items] ([dev.seamshare.tools.ToolRunner.run]): cancellable, throws on failure. */
+    /**
+     * Runs [tool] over [items] ([dev.seamshare.tools.ToolRunner.run]): cancellable, throws on
+     * failure. A result is either returned or deleted, never lost: a cancellation that lands as
+     * it comes back deletes it.
+     */
     suspend fun runTool(tool: Tool, items: List<OutItem>, onProgress: (Float) -> Unit): List<OutItem>
 
     /** Saves [item] into its SeamShare folder in shared storage, as a received file is. Blocking I/O; throws on failure. */
     fun saveToDevice(item: OutItem)
+
+    /** Lets go of what [items] hold ([releaseItems]): descriptors closed, cache files and tool results deleted. Blocking I/O. */
+    fun release(items: List<OutItem>) = releaseItems(items)
 
     /** Outlives the Stage: a send that has started finishes in it. */
     val scope: CoroutineScope

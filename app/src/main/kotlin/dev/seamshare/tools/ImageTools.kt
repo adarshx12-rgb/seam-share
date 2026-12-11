@@ -138,7 +138,8 @@ internal object ImageTools {
     private fun sourceOf(work: ToolWork, item: OutItem): ImageDecoder.Source {
         val open = (item.body as? ItemBody.Stream)?.open
         val file: File? = (open as? CachedFile)?.file ?: (open as? ToolFile)?.file
-        if (file != null) return ImageDecoder.createSource(file)
+        if (file != null) return ImageDecoder.createSource(file).also { work.charge(file) }
+        // Read by the decoder itself, as far as the image needs (its size is checked first).
         work.contentUri(item)?.let { return ImageDecoder.createSource(work.app.contentResolver, it) }
         return ImageDecoder.createSource(work.localFile(item))
     }
