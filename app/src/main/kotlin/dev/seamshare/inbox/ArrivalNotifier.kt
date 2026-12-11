@@ -18,7 +18,7 @@ import dev.seamshare.R
 import dev.seamshare.core.Kind
 import dev.seamshare.data.ShelfItem
 import dev.seamshare.data.ShelfState
-import dev.seamshare.onboarding.MainActivity
+import dev.seamshare.stage.StageActivity
 import dev.seamshare.ui.displayName
 
 /**
@@ -49,8 +49,8 @@ class ArrivalNotifier(context: Context) {
             NotificationChannel(CHANNEL_ID, "Received items", NotificationManager.IMPORTANCE_DEFAULT),
         )
         val id = notificationId(item.rowId)
-        // TODO(Task 10): plain text should open the Stage's Shelf instead of MainActivity.
-        val tap = openIntentFor(item) ?: Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        // Links and files open; plain text (and anything else) opens the Stage's Shelf.
+        val tap = openIntentFor(item) ?: StageActivity.intent(context, openShelf = true)
         val pending = PendingIntent.getActivity(
             context, id, tap, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )

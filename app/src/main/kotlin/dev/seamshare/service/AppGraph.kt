@@ -46,6 +46,12 @@ class AppGraph(app: Application) {
         SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e -> Log.e(TAG, "background work failed", e) },
     )
 
+    /**
+     * True while the Stage is on screen: the service hides the orb meanwhile. Per process, so a
+     * Stage that dies with its process cannot leave the orb hidden.
+     */
+    val stageShown = MutableStateFlow(false)
+
     /** This phone as other phones see it, kept current from [prefs]; null until first read from disk. */
     private val self = MutableStateFlow<PeerInfo?>(null)
 

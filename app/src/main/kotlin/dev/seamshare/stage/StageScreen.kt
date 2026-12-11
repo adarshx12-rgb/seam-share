@@ -1,0 +1,308 @@
+package dev.seamshare.stage
+
+import android.graphics.Bitmap
+import android.net.Uri
+import android.util.Size
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import dev.seamshare.core.Kind
+import dev.seamshare.core.PortalSpot
+import dev.seamshare.core.pickPortal
+import dev.seamshare.ui.Holo
+import dev.seamshare.ui.HoloCard
+import dev.seamshare.ui.PortalRing
+import dev.seamshare.ui.displayName
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+
+/** Portals shown side by side before the row scrolls. */
+private const val MAX_FIXED_PORTALS = 4
+
+/** How long a failed send flashes before the Stage closes. */
+private const val FAILURE_FLASH_MS = 600L
+
+/** A portal's centre in root pixels, and whether that centre is on screen (not scrolled away). */
+private data class Spot(val centre: Offset, val visible: Boolean)
+
+/**
+ * The Stage: portals for trusted nearby phones along the top, the card in the middle, `+ Files`
+ * and `Shelf` at the bottom, over a see-through scrim. Fling the card up into a portal to send it.
+ */
+@Composable
+fun StageScreen(
+    vm: StageViewModel,
+    showShelf: Boolean,
+    onShowShelf: (Boolean) -> Unit,
+    onAddFiles: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val card by vm.card.collectAsState()
+    val portals by vm.portals.collectAsState()
+    val phase by vm.phase.collectAsState()
+    val sending = phase != SendPhase.Idle
+    val failedOn = (phase as? SendPhase.Done)?.takeIf { it.anyFailed }?.deviceId
+
+    val view = LocalView.current
+    DisposableEffect(sending) {
+        view.keepScreenOn = sending
+        onDispose { view.keepScreenOn = false }
+    }
+    LaunchedEffect(phase) {
+        val done = phase as? SendPhase.Done ?: return@LaunchedEffect
+        if (done.anyFailed) delay(FAILURE_FLASH_MS)
+        onClose()
+    }
+
+    val spots = remember { mutableStateMapOf<String, Spot>() }
+    val scrimTaps = remember { MutableInteractionSource() }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Holo.Glass) // edge to edge: under the system bars too
+            .clickable(scrimTaps, indication = null, enabled = !sending, onClick = onClose),
+    ) {
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
+            PortalRow(portals, failedOn, spots)
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                val ready = card as? Card.Ready
+                if (ready == null) {
+                    if (!sending) Text("Copy something or add files", color = Holo.Cyan, textAlign = TextAlign.Center)
+                } else {
+                    FlingCard(ready, sending, portals, spots, onFling = vm::sendTo)
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                TextButton(onClick = onAddFiles, enabled = !sending) { Text("+ Files", color = if (sending) Holo.Dim else Holo.Cyan) }
+                TextButton(onClick = { onShowShelf(true) }) { Text("Shelf", color = Holo.Cyan) }
+            }
+        }
+        if (showShelf) ShelfPlaceholder { onShowShelf(false) }
+    }
+}
+
+@Composable
+private fun PortalRow(portals: List<Portal>, failedOn: String?, spots: MutableMap<String, Spot>) {
+    LaunchedEffect(portals) { spots.keys.retainAll(portals.map { it.device.id }.toSet()) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+        val items: @Composable RowScope.() -> Unit = {
+            portals.forEach { p -> PortalNode(p, failed = p.device.id == failedOn, spots) }
+        }
+        when {
+            portals.isEmpty() -> Box(Modifier.weight(1f).heightIn(min = 64.dp), contentAlignment = Alignment.Center) {
+                Text("No trusted phones nearby", color = Holo.Cyan, textAlign = TextAlign.Center)
+            }
+            portals.size > MAX_FIXED_PORTALS -> Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), content = items)
+            else -> Row(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceEvenly, content = items)
+        }
+        NewDeviceNode()
+    }
+}
+
+@Composable
+private fun PortalNode(portal: Portal, failed: Boolean, spots: MutableMap<String, Spot>) {
+    Column(Modifier.width(84.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        PortalRing(
+            portal.progress, failed = failed,
+            modifier = Modifier.onGloballyPositioned { c ->
+                val centre = c.positionInRoot() + Offset(c.size.width / 2f, c.size.height / 2f)
+                spots[portal.device.id] = Spot(centre, c.boundsInRoot().contains(centre))
+            },
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(displayName(portal.device.name), color = Holo.Cyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** Opens the branch view for new phones in Task 11; inert until then. */
+@Composable
+private fun NewDeviceNode() {
+    Column(Modifier.width(84.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        PortalRing(null, dim = true) { Text("+", color = Holo.Dim) }
+        Spacer(Modifier.height(6.dp))
+        Text("New device", color = Holo.Dim, maxLines = 1)
+    }
+}
+
+/** The card: follows the finger; an upward fling sends it into a portal, anything else springs back. */
+@Composable
+private fun FlingCard(
+    card: Card.Ready,
+    sending: Boolean,
+    portals: List<Portal>,
+    spots: Map<String, Spot>,
+    onFling: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current.density
+    val offset = remember(card) { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val shrink = remember(card) { Animatable(1f) }
+    var restCentre by remember { mutableStateOf(Offset.Zero) }
+    var flying by remember(card) { mutableStateOf(false) }
+    val current by rememberUpdatedState(portals) // the gesture outlives recompositions
+    if (sending && !flying) return // sent: the card has gone into the portal
+
+    Box(
+        Modifier
+            .onGloballyPositioned { c -> restCentre = c.positionInRoot() + Offset(c.size.width / 2f, c.size.height / 2f) }
+            // Before the offset: positions stay in the card's resting frame, a shift of root coordinates.
+            .pointerInput(card, sending) {
+                if (sending) return@pointerInput
+                val tracker = VelocityTracker()
+                detectDragGestures(
+                    onDragStart = { tracker.resetTracking() },
+                    onDrag = { change, amount ->
+                        change.consume()
+                        tracker.addPosition(change.uptimeMillis, change.position)
+                        scope.launch { offset.snapTo(offset.value + amount) }
+                    },
+                    onDragEnd = {
+                        val v = tracker.calculateVelocity()
+                        val visible = current.mapNotNull { p ->
+                            spots[p.device.id]?.takeIf { it.visible }?.let { PortalSpot(p.device.id, it.centre.x, it.centre.y) }
+                        }
+                        val at = restCentre + offset.value
+                        val target = flingTarget(visible, at.x, at.y, v.x, v.y, density)
+                        val into = target?.let { spots[it]?.centre }
+                        if (target == null || into == null) {
+                            scope.launch { offset.animateTo(Offset.Zero, spring()) }
+                        } else {
+                            flying = true
+                            onFling(target)
+                            scope.launch { launch { shrink.animateTo(0.1f, tween(250)) }; offset.animateTo(into - restCentre, tween(250)) }
+                                .invokeOnCompletion { flying = false }
+                        }
+                    },
+                    onDragCancel = { scope.launch { offset.animateTo(Offset.Zero, spring()) } },
+                )
+            }
+            .offset { IntOffset(offset.value.x.roundToInt(), offset.value.y.roundToInt()) }
+            .scale(shrink.value)
+            .clickable(remember { MutableInteractionSource() }, indication = null) {}, // a tap on the card is not a scrim tap
+    ) {
+        HoloCard(Modifier.widthIn(max = 320.dp)) { CardFace(card) }
+    }
+}
+
+@Composable
+private fun CardFace(card: Card.Ready) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        card.thumbnail?.let { Thumbnail(it) }
+        val one = card.items.singleOrNull()
+        val big = one?.meta?.kind == Kind.TEXT
+        Text(card.label, color = Holo.Cyan, maxLines = if (big) 8 else 2, overflow = TextOverflow.Ellipsis)
+        if (one == null || one.text == null) {
+            Text(formatSize(card.items.sumOf { it.meta.size }), color = Holo.Dim)
+        }
+    }
+}
+
+@Composable
+private fun Thumbnail(uri: Uri) {
+    val context = LocalContext.current
+    val bitmap by produceState<Bitmap?>(null, uri) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                context.contentResolver.loadThumbnail(uri, Size(512, 512), null)
+            } catch (_: Exception) { // IOException, SecurityException: show the card without it
+                null
+            }
+        }
+    }
+    bitmap?.let {
+        Image(it.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.heightIn(max = 200.dp))
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+/** TEMPORARY (replaced in Task 13): the Shelf sheet. */
+@Composable
+private fun ShelfPlaceholder(onDismiss: () -> Unit) {
+    BackHandler(onBack = onDismiss)
+    Box(
+        Modifier.fillMaxSize().clickable(remember { MutableInteractionSource() }, indication = null, onClick = onDismiss),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        HoloCard(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
+            Text("Shelf comes next", color = Holo.Cyan)
+        }
+    }
+}
+
+private fun formatSize(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> "%.1f KB".format(bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(bytes / (1024.0 * 1024))
+    else -> "%.2f GB".format(bytes / (1024.0 * 1024 * 1024))
+}
+
+/**
+ * The portal a release sends to: positions in root pixels and velocity in pixels per second are
+ * turned into dp and dp/s (y grows downward) for [pickPortal]. Null when it is not a send.
+ */
+internal fun flingTarget(spotsPx: List<PortalSpot>, cardXPx: Float, cardYPx: Float, vxPx: Float, vyPx: Float, density: Float): String? {
+    if (!(density > 0f) || !density.isFinite()) return null
+    val spots = spotsPx.map { PortalSpot(it.id, it.x / density, it.y / density) }
+    return pickPortal(spots, cardXPx / density, cardYPx / density, vxPx / density, vyPx / density)
+}

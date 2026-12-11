@@ -59,6 +59,37 @@
             </intent-filter>
         </activity>
 
+        <!--
+        The Stage. Its own task (empty affinity), so it opens over the app in use rather than over
+        SeamShare's settings; singleTask, so a share while it is open replaces the card; not in
+        recents. Exported for the share sheet and the text-selection menu: extras are untrusted.
+        -->
+        <activity
+            android:name=".stage.StageActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="SeamShare"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@style/Theme.SeamShare.Stage">
+            <intent-filter android:label="SeamShare">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter android:label="SeamShare">
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <!-- "SeamShare" in the text-selection menu, beside Copy and Select all. -->
+            <intent-filter android:label="SeamShare">
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".service.SeamService"
             android:exported="false"

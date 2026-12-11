@@ -28,6 +28,8 @@ import dev.seamshare.net.NearbyDevice
 import dev.seamshare.onboarding.MainActivity
 import dev.seamshare.overlay.OrbController
 import dev.seamshare.overlay.orbDimmed
+import dev.seamshare.stage.OutgoingCache
+import dev.seamshare.stage.StageActivity
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -82,7 +84,7 @@ class SeamService : Service() {
             return START_NOT_STICKY
         }
         if (scope == null) startWork()
-        orb?.show() // every start checks the overlay permission again
+        if (!graph.stageShown.value) orb?.show() // every start checks the overlay permission again
         return START_STICKY
     }
 
@@ -159,8 +161,12 @@ class SeamService : Service() {
             // When the phone is in use the overlay (Task 12) shows arrivals instead.
             graph.inbox.arrivals.collect { item -> if (notifier.phoneIsAway()) notifier.show(item) }
         }
-        val orb = OrbController(this, graph.prefs) { Log.i("SeamShare", "orb tap") } // Task 10 opens the Stage
+        s.launch(Dispatchers.IO) { OutgoingCache.sweep(this@SeamService) } // copies left by an earlier process
+        val orb = OrbController(this, graph.prefs, ::openStage)
         this.orb = orb
+        s.launch(Dispatchers.Main) {
+            graph.stageShown.collect { shown -> if (shown) orb.hide() else orb.show() }
+        }
         s.launch(Dispatchers.Main) {
             val nearby = withContext(Dispatchers.IO) { graph.discovery.devices } // first use reads the id from disk
             combine(nearby, graph.trust.observe(), ::orbDimmed)
@@ -168,6 +174,19 @@ class SeamService : Service() {
                 .flowOn(Dispatchers.Default)
                 .catch { e -> Log.w(TAG, "cannot follow nearby devices for the orb", e) } // the orb keeps its state
                 .collect { dimmed -> orb.setDimmed(dimmed) }
+        }
+    }
+
+    /**
+     * The orb was tapped. A plain startActivity from this service is allowed from the background
+     * because the user granted SYSTEM_ALERT_WINDOW (and the orb is a visible window); the
+     * PendingIntent opt-ins of Android 14+ do not apply to it.
+     */
+    private fun openStage() {
+        try {
+            startActivity(StageActivity.intent(this))
+        } catch (e: RuntimeException) { // ActivityNotFoundException, SecurityException
+            Log.w(TAG, "cannot open the Stage", e)
         }
     }
 
