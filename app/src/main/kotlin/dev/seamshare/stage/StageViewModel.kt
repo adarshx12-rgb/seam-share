@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.seamshare.core.ItemBody
 import dev.seamshare.core.Kind
+import dev.seamshare.core.PairResult
 import dev.seamshare.core.Peer
 import dev.seamshare.core.PeerStatus
 import dev.seamshare.core.SendResult
@@ -19,6 +20,7 @@ import dev.seamshare.service.AppGraph
 import dev.seamshare.ui.displayName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -39,6 +41,13 @@ sealed interface SendPhase {
     object Idle : SendPhase
     data class Sending(val deviceId: String, val progress: Float) : SendPhase
     data class Done(val deviceId: String, val anyFailed: Boolean) : SendPhase
+}
+
+/** Pairing with a new phone from the branch view: none, waiting for [device]'s answer, or the outcome. */
+sealed interface Pairing {
+    object Idle : Pairing
+    data class Waiting(val device: NearbyDevice) : Pairing
+    data class Said(val message: String) : Pairing
 }
 
 /**
@@ -64,7 +73,71 @@ class StageViewModel(private val graph: AppGraph) : ViewModel() {
         combine(nearby, graph.trust.observe(), _phase) { n, known, phase -> portalsOf(n, known, phase) }
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    /** Nearby phones that may be asked to pair; see [strangersOf]. */
+    val strangers: StateFlow<List<NearbyDevice>> =
+        combine(nearby, graph.trust.observe(), ::strangersOf)
+            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _branchOpen = MutableStateFlow(false)
+
+    /** True while the branch view replaces the portal row. */
+    val branchOpen: StateFlow<Boolean> = _branchOpen.asStateFlow()
+
+    private val _pairing = MutableStateFlow<Pairing>(Pairing.Idle)
+    val pairing: StateFlow<Pairing> = _pairing.asStateFlow()
+    private var pairJob: Job? = null
+
     private val main = Handler(Looper.getMainLooper())
+
+    /**
+     * Opens or closes the branch view; the last outcome is forgotten either way, and closing it
+     * stops an attempt still waiting for an answer.
+     */
+    fun showBranch(open: Boolean) {
+        if (!open) cancelPairing()
+        _branchOpen.value = open
+        if (_pairing.value is Pairing.Said) _pairing.value = Pairing.Idle
+    }
+
+    /**
+     * Asks [device] to pair, then on `Allowed` sends the current card with the returned secret
+     * (storing the peer first when the answer is `Always trust`). One attempt at a time; none
+     * while a send runs. Runs in the view model's scope: leaving the Stage cancels it. [pairing]
+     * follows it; [onDone] gets the result (an answer for another id counts as `Refused`).
+     */
+    fun shareWithNew(device: NearbyDevice, onDone: (PairResult) -> Unit = {}) {
+        if (pairJob?.isActive == true || _phase.value != SendPhase.Idle) return
+        _pairing.value = Pairing.Waiting(device)
+        pairJob = viewModelScope.launch {
+            val result = try {
+                checkedPairResult(graph.withClient { it.pair(device.endpoint) }, device.id)
+            } finally {
+                if (_pairing.value == Pairing.Waiting(device)) _pairing.value = Pairing.Idle // also when cancelled
+            }
+            if (result is PairResult.Allowed && result.always) storeTrusted(result)
+            val ready = _card.value as? Card.Ready
+            pairMessage(result, device.name, cardReady = ready != null)?.let { _pairing.value = Pairing.Said(it) }
+            if (result is PairResult.Allowed) {
+                if (result.always) _branchOpen.value = false // the new portal shows the send
+                if (ready != null) send(ready, device.id, Pinned(device, result.secret))
+            }
+            onDone(result)
+        }
+    }
+
+    /** Stops a pairing attempt that is waiting for an answer. */
+    fun cancelPairing() {
+        pairJob?.cancel()
+    }
+
+    /** Stores an `Always trust` answer; a failure is logged and the card is still sent this once. */
+    private suspend fun storeTrusted(allowed: PairResult.Allowed) {
+        try {
+            withContext(Dispatchers.IO) { graph.trust.trust(allowed.peer.id, allowed.peer.name, allowed.secret) }
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot store a trusted phone: ${e.javaClass.simpleName}")
+        }
+    }
 
     /** Replaces the card; ignored once a send has started. Releases what the old card held. */
     fun setCard(card: Card) {
@@ -101,12 +174,19 @@ class StageViewModel(private val graph: AppGraph) : ViewModel() {
      */
     fun sendTo(deviceId: String) {
         val ready = _card.value as? Card.Ready ?: return
+        send(ready, deviceId, pinned = null)
+    }
+
+    /** A phone just paired with and its secret: sent to without looking either up again. */
+    private class Pinned(val device: NearbyDevice, val secret: ByteArray)
+
+    private fun send(ready: Card.Ready, deviceId: String, pinned: Pinned?) {
         if (_phase.value != SendPhase.Idle) return
         _phase.value = SendPhase.Sending(deviceId, 0f)
         graph.scope.launch {
             var anyFailed = true
             try {
-                anyFailed = deliver(deviceId, ready.items)
+                anyFailed = deliver(deviceId, ready.items, pinned)
             } catch (e: Exception) {
                 Log.w(TAG, "the send failed: ${e.javaClass.simpleName}")
             } finally {
@@ -117,10 +197,10 @@ class StageViewModel(private val graph: AppGraph) : ViewModel() {
     }
 
     /** Runs on the graph's IO scope. True if any item failed. */
-    private suspend fun deliver(deviceId: String, items: List<OutItem>): Boolean {
-        val device = graph.discovery.devices.value.firstOrNull { it.id == deviceId }
-        val peer = graph.trust.get(deviceId)
-        val secret = peer?.takeIf { it.status == PeerStatus.TRUSTED }?.secret
+    private suspend fun deliver(deviceId: String, items: List<OutItem>, pinned: Pinned?): Boolean {
+        val device = pinned?.device ?: graph.discovery.devices.value.firstOrNull { it.id == deviceId }
+        val peer = if (pinned == null) graph.trust.get(deviceId) else null
+        val secret = pinned?.secret ?: peer?.takeIf { it.status == PeerStatus.TRUSTED }?.secret
         val peerName = device?.name ?: peer?.name ?: ""
         if (device == null || secret == null) { // gone or no longer trusted since the fling
             items.forEach { record(deviceId, peerName, it, ok = false) }

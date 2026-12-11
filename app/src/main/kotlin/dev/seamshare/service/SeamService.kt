@@ -19,14 +19,13 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import dev.seamshare.R
-import dev.seamshare.core.PairDecision
-import dev.seamshare.core.PairPrompter
 import dev.seamshare.core.PeerInfo
 import dev.seamshare.core.SeamServer
 import dev.seamshare.inbox.ArrivalNotifier
 import dev.seamshare.net.NearbyDevice
 import dev.seamshare.onboarding.MainActivity
 import dev.seamshare.overlay.OrbController
+import dev.seamshare.overlay.PairPromptOverlay
 import dev.seamshare.overlay.orbDimmed
 import dev.seamshare.stage.OutgoingCache
 import dev.seamshare.stage.StageActivity
@@ -58,6 +57,9 @@ class SeamService : Service() {
     private var scope: CoroutineScope? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+
+    /** Asks the user about pairing requests; used by the server on its own threads. */
+    private val prompter by lazy { PairPromptOverlay(applicationContext) }
 
     /** The floating orb; touched only on the main thread. */
     private var orb: OrbController? = null
@@ -91,6 +93,7 @@ class SeamService : Service() {
     override fun onDestroy() {
         orb?.hide()
         orb = null
+        prompter.close() // an open request is removed and goes unanswered
         wifiCallback?.let { connectivity().unregisterNetworkCallback(it) }
         wifiCallback = null
         multicastLock?.let { if (it.isHeld) it.release() }
@@ -217,7 +220,7 @@ class SeamService : Service() {
         val self = PeerInfo(graph.prefs.deviceId, name)
         var failures = 0
         while (server == null) {
-            val s = SeamServer(self, graph.trust, graph.once, graph.limiter, AlwaysPrompter,
+            val s = SeamServer(self, graph.trust, graph.once, graph.limiter, prompter,
                 graph.inbox, { visibleToNew }, graph.clock)
             try {
                 serverPort = s.start(link.ipv4)
@@ -340,9 +343,4 @@ class SeamService : Service() {
             context.stopService(Intent(context, SeamService::class.java))
         }
     }
-}
-
-/** TEMPORARY (removed in Task 11): accepts every pairing request as "always", for testing receiving. */
-private object AlwaysPrompter : PairPrompter {
-    override suspend fun ask(from: PeerInfo): PairDecision = PairDecision.ALWAYS
 }

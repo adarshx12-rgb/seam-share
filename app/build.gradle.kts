@@ -26,7 +26,7 @@ android {
 
     buildFeatures {
         compose = true
-        // BuildConfig.DEBUG: Prefs' main-thread check on deviceId (permanent) and the temporary test button (Task 8)
+        // BuildConfig.DEBUG: Prefs' main-thread check on deviceId
         buildConfig = true
     }
 }

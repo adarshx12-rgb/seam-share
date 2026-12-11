@@ -95,6 +95,12 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- The three answers to a pairing request shown as a notification (phone locked). Only
+             SeamShare's own PendingIntents reach it; each carries the open request's token. -->
+        <receiver
+            android:name=".overlay.PairPromptReceiver"
+            android:exported="false" />
+
         <receiver
             android:name=".service.BootReceiver"
             android:exported="true">

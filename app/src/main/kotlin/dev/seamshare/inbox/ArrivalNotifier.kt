@@ -30,9 +30,7 @@ class ArrivalNotifier(context: Context) {
     private val manager = this.context.getSystemService(NotificationManager::class.java)
 
     /** True when the screen is off or the keyguard is up: then nobody sees an on-screen hint. */
-    fun phoneIsAway(): Boolean =
-        !context.getSystemService(PowerManager::class.java).isInteractive ||
-            context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+    fun phoneIsAway(): Boolean = phoneIsAway(context)
 
     /** Posts a notification for [item]; does nothing without the notification permission. Never throws. */
     fun show(item: ShelfItem) {
@@ -108,6 +106,11 @@ class ArrivalNotifier(context: Context) {
         }
     }
 }
+
+/** True when the screen is off or the keyguard is up: then nobody sees an on-screen window. */
+fun phoneIsAway(context: Context): Boolean =
+    !context.getSystemService(PowerManager::class.java).isInteractive ||
+        context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
 /**
  * What opening [item] does: links (http and https only) open in a browser, saved files open in

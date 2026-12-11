@@ -1,0 +1,104 @@
+package dev.seamshare.overlay
+
+import dev.seamshare.core.PairDecision
+import dev.seamshare.core.Peer
+import dev.seamshare.core.PeerInfo
+import dev.seamshare.core.PeerStatus
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PairPromptRulesTest {
+    private fun trusted(id: String, name: String) = Peer(id, name, PeerStatus.TRUSTED, ByteArray(32))
+    private fun blocked(id: String, name: String) = Peer(id, name, PeerStatus.BLOCKED, null)
+
+    // --- the question ---
+
+    @Test
+    fun theQuestionNamesTheRequesterSafely() {
+        assertEquals("Allow Pixel to share with this phone?", promptQuestion(PeerInfo("p", "Pixel")))
+        assertEquals("Allow Unknown device to share with this phone?", promptQuestion(PeerInfo("p", "")))
+        assertEquals("Allow a�b to share with this phone?", promptQuestion(PeerInfo("p", "a‮b")))
+    }
+
+    // --- impersonation hints ---
+
+    @Test
+    fun aNewPhoneWithANewNameGetsNoHint() {
+        assertTrue(promptHints(PeerInfo("new", "Pixel"), listOf(trusted("t", "Galaxy"))).isEmpty())
+    }
+
+    @Test
+    fun anAlreadyTrustedIdIsFlagged() {
+        assertEquals(
+            listOf(ALREADY_TRUSTED_HINT),
+            promptHints(PeerInfo("t", "Galaxy"), listOf(trusted("t", "Galaxy"))),
+        )
+        assertEquals(
+            "This phone is already trusted. Only allow if you just reinstalled SeamShare on it.",
+            ALREADY_TRUSTED_HINT,
+        )
+    }
+
+    @Test
+    fun anotherTrustedPhoneWithTheSameShownNameIsFlagged() {
+        assertEquals(
+            listOf(SAME_NAME_HINT),
+            promptHints(PeerInfo("new", "Galaxy"), listOf(trusted("t", "Galaxy"))),
+        )
+        assertEquals("Another trusted phone has this name.", SAME_NAME_HINT)
+        // Names are compared as shown: an invisible override character does not make them differ.
+        assertEquals(
+            listOf(SAME_NAME_HINT),
+            promptHints(PeerInfo("new", "Gal‮axy"), listOf(trusted("t", "Gal‭axy"))),
+        )
+    }
+
+    @Test
+    fun bothHintsCanApplyAtOnce() {
+        val known = listOf(trusted("t", "Galaxy"), trusted("u", "Galaxy"))
+        assertEquals(listOf(ALREADY_TRUSTED_HINT, SAME_NAME_HINT), promptHints(PeerInfo("t", "Galaxy"), known))
+    }
+
+    @Test
+    fun theSameIdsOwnNameDoesNotCountAsAnotherPhone() {
+        assertEquals(listOf(ALREADY_TRUSTED_HINT), promptHints(PeerInfo("t", "Galaxy"), listOf(trusted("t", "Galaxy"))))
+    }
+
+    @Test
+    fun blockedPhonesNeverRaiseHints() {
+        assertTrue(promptHints(PeerInfo("b", "Galaxy"), listOf(blocked("b", "Galaxy"), blocked("c", "Galaxy"))).isEmpty())
+    }
+
+    // --- notification action tokens ---
+
+    @Test
+    fun onlyTheExactTokenOfTheOpenRequestMatches() {
+        assertTrue(tokenMatches("3f9a0c", "3f9a0c"))
+        assertFalse(tokenMatches("3f9a0c", "3f9a0d"))
+        assertFalse(tokenMatches("3f9a0c", "3f9a0"))
+        assertFalse(tokenMatches("3f9a0c", ""))
+        assertFalse(tokenMatches("3f9a0c", null))
+        assertFalse(tokenMatches(null, "3f9a0c")) // no request open: a stale action
+        assertFalse(tokenMatches(null, null))
+    }
+
+    @Test
+    fun tokensAreLongRandomAndDistinct() {
+        val tokens = List(50) { newPromptToken() }
+        assertEquals(50, tokens.toSet().size)
+        tokens.forEach { assertTrue(it.length >= 32) }
+    }
+
+    @Test
+    fun anActionNamesADecisionOrNoAnswer() {
+        assertEquals(PairDecision.ONCE, decisionOf("ONCE"))
+        assertEquals(PairDecision.ALWAYS, decisionOf("ALWAYS"))
+        assertEquals(PairDecision.BLOCK, decisionOf("BLOCK"))
+        assertNull(decisionOf("DISMISS"))
+        assertNull(decisionOf("always"))
+        assertNull(decisionOf(null))
+    }
+}

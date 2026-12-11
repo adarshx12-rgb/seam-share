@@ -73,7 +73,10 @@ class StageActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (!isChangingConfigurations) applicationContext.graph.stageShown.value = false
+        if (!isChangingConfigurations) {
+            applicationContext.graph.stageShown.value = false
+            vm.cancelPairing() // leaving the Stage stops a pairing attempt; the other phone's prompt times out
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

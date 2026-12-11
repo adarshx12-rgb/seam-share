@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -45,6 +46,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +62,7 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -67,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import dev.seamshare.core.Kind
 import dev.seamshare.core.PortalSpot
 import dev.seamshare.core.pickPortal
+import dev.seamshare.net.NearbyDevice
 import dev.seamshare.ui.Holo
 import dev.seamshare.ui.HoloCard
 import dev.seamshare.ui.PortalRing
@@ -103,6 +107,11 @@ fun StageScreen(
     val phase by vm.phase.collectAsState()
     val sending = phase != SendPhase.Idle
     val failedOn = (phase as? SendPhase.Done)?.takeIf { it.anyFailed }?.deviceId
+    val branchOpen by vm.branchOpen.collectAsState()
+    val strangers by vm.strangers.collectAsState()
+    val pairing by vm.pairing.collectAsState()
+    var confirmId by rememberSaveable { mutableStateOf<String?>(null) }
+    val waiting = pairing is Pairing.Waiting
 
     val view = LocalView.current
     DisposableEffect(sending) {
@@ -124,26 +133,49 @@ fun StageScreen(
             .clickable(scrimTaps, indication = null, enabled = !sending, onClick = onClose),
     ) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
-            PortalRow(portals, failedOn, spots)
+            if (branchOpen) {
+                BackHandler { vm.showBranch(false) }
+                BranchView(strangers, pairing, phase, onTapEnd = { confirmId = it.id }, onClose = { vm.showBranch(false) })
+            } else {
+                PortalRow(portals, failedOn, spots, onNewDevice = { if (!sending) vm.showBranch(true) })
+            }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 val ready = card as? Card.Ready
                 if (ready == null) {
                     if (!sending) Text("Copy something or add files", color = Holo.Cyan, textAlign = TextAlign.Center)
                 } else {
-                    FlingCard(ready, sending, portals, spots, onFling = vm::sendTo)
+                    // In the branch view no portal is on screen, so nothing can be flung into one.
+                    FlingCard(ready, sending, if (branchOpen) emptyList() else portals, spots, onFling = vm::sendTo)
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                TextButton(onClick = onAddFiles, enabled = !sending) { Text("+ Files", color = if (sending) Holo.Dim else Holo.Cyan) }
+                TextButton(onClick = onAddFiles, enabled = !sending && !waiting) {
+                    Text("+ Files", color = if (sending || waiting) Holo.Dim else Holo.Cyan)
+                }
                 TextButton(onClick = { onShowShelf(true) }) { Text("Shelf", color = Holo.Cyan) }
             }
         }
         if (showShelf) ShelfPlaceholder { onShowShelf(false) }
     }
+
+    val confirming = confirmId?.let { id -> strangers.firstOrNull { it.id == id } }
+    if (confirming != null && branchOpen) {
+        ShareDialog(confirming, onShare = { confirmId = null; vm.shareWithNew(confirming) }, onCancel = { confirmId = null })
+    }
 }
 
 @Composable
-private fun PortalRow(portals: List<Portal>, failedOn: String?, spots: MutableMap<String, Spot>) {
+private fun ShareDialog(device: NearbyDevice, onShare: () -> Unit, onCancel: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Share with ${displayName(device.name)}?") },
+        confirmButton = { TextButton(onClick = onShare) { Text("Share") } },
+        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun PortalRow(portals: List<Portal>, failedOn: String?, spots: MutableMap<String, Spot>, onNewDevice: () -> Unit) {
     LaunchedEffect(portals) { spots.keys.retainAll(portals.map { it.device.id }.toSet()) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
         val items: @Composable RowScope.() -> Unit = {
@@ -156,7 +188,7 @@ private fun PortalRow(portals: List<Portal>, failedOn: String?, spots: MutableMa
             portals.size > MAX_FIXED_PORTALS -> Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), content = items)
             else -> Row(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceEvenly, content = items)
         }
-        NewDeviceNode()
+        NewDeviceNode(lit = false, onClick = onNewDevice)
     }
 }
 
@@ -175,13 +207,17 @@ private fun PortalNode(portal: Portal, failed: Boolean, spots: MutableMap<String
     }
 }
 
-/** Opens the branch view for new phones in Task 11; inert until then. */
+/** `New device`: opens the branch view from the portal row, and closes it again ([lit]) from there. */
 @Composable
-private fun NewDeviceNode() {
-    Column(Modifier.width(84.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        PortalRing(null, dim = true) { Text("+", color = Holo.Dim) }
+internal fun NewDeviceNode(lit: Boolean, onClick: () -> Unit) {
+    val color = if (lit) Holo.Cyan else Holo.Dim
+    Column(
+        Modifier.width(84.dp).clickable(role = Role.Button, onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        PortalRing(null, dim = !lit) { Text("+", color = color) }
         Spacer(Modifier.height(6.dp))
-        Text("New device", color = Holo.Dim, maxLines = 1)
+        Text("New device", color = color, maxLines = 1)
     }
 }
 
