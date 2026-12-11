@@ -160,6 +160,36 @@ through a branch view and need an Allow on both phones.
 - Requests from blocked devices, and sends from devices that are neither
   trusted nor just allowed, are refused.
 
+### Tools (added by the owner on 2026-12-11)
+
+The owner's intent: converting, compressing and merging files should not need
+a website. It happens on the Stage, in one tap, and the result can be flung
+straight to another phone.
+
+- A `Tools` node sits on the Stage's portal row next to `New device`. It is
+  lit only when the card holds files a tool can work on. Tapping it grows a
+  branch with one end per tool that fits the card.
+- Tapping a tool runs it on the phone (nothing is uploaded anywhere) and the
+  card becomes the result, showing the new name and the size before and
+  after. The user then flings as usual. So: tap `Tools`, tap the tool, fling.
+- A `Save` button appears for a result card, to keep it on this phone
+  without sending (same folders as received items).
+- Tools in v1:
+  - Images: `Compress`, `To JPEG`, `To PNG`, `To PDF` (several images become
+    one PDF, one per page).
+  - PDFs: `Merge PDF` (two or more PDFs, or PDFs mixed with images, in card
+    order), `Shrink PDF` (one PDF; pages are re-saved as images, so text is
+    no longer selectable — the tool says so).
+  - Videos: `Compress video` (720p).
+  - Any files: `Zip`.
+- Not in v1: Word / Excel / PowerPoint to PDF and back (needs a server or a
+  very large library), reordering pages, splitting PDFs, password-protected
+  PDFs, choosing quality levels.
+- Placement is the designer's reading of "a button at the node": it is on
+  the main portal row rather than inside the `New device` branch, so it also
+  works when sending to trusted phones. Visual treatment is deferred with the
+  rest of the design pass.
+
 ### Under the hood
 
 - **Discovery:** each phone advertises and browses the mDNS service

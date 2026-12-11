@@ -47,6 +47,7 @@ core/src/main/kotlin/dev/seamshare/core/
   SeamServer.kt       Ktor server: POST /pair, POST /send
   SeamClient.kt       Ktor client: pair(), send()
   FlingTargeting.kt   pickPortal()
+  Tools.kt            Tool, availableTools, outputName, zipTo   (Task 14)
 core/src/test/kotlin/dev/seamshare/core/   one test file per source file, plus Fakes.kt
 app/src/main/AndroidManifest.xml
 app/src/main/kotlin/dev/seamshare/
@@ -56,6 +57,7 @@ app/src/main/kotlin/dev/seamshare/
   inbox/  MediaStoreInbox.kt, ArrivalNotifier.kt
   overlay/OrbController.kt, ArrivalOverlay.kt, PairPromptOverlay.kt
   stage/  StageActivity.kt, StageViewModel.kt, StageScreen.kt, BranchView.kt, ShelfSheet.kt, CardSource.kt
+  tools/  ToolRunner.kt, ImageTools.kt, PdfTools.kt, VideoTools.kt   (Task 15; plus stage/ToolsBranch.kt)
   onboarding/MainActivity.kt, OnboardingScreen.kt
   ui/     Holo.kt (colours, portal ring, card frame)
 app/src/test/kotlin/dev/seamshare/data/   RoomTrustStoreTest.kt, ShelfRepositoryTest.kt
@@ -455,12 +457,97 @@ Rules: `Shelf` opens a bottom sheet listing items newest first: an arrow for dir
 - [ ] **Step 2: Verify on two phones.** Expected: after the earlier tasks' transfers both phones list sent and received items in order with correct names; tap on a received text then paste gives that text; long-press → `Send again` puts it back on the card and a fling delivers it; `Delete` removes the row and the photo is still in the gallery; a failed transfer shows `Failed`.
 - [ ] **Step 3:** Commit: `feat(app): shelf history`.
 
-### Task 14: Hologram pass, checklist, full run
+### Task 14: Tool rules and zip (core)
+
+Added 2026-12-11 with the spec's "Tools" section.
+
+**Files:** Create `core/src/main/kotlin/dev/seamshare/core/Tools.kt`, test `ToolsTest.kt`.
+
+**Consumes:** `ItemMeta`, `Kind`, `sanitizeFileName`.
+
+**Produces:**
+```kotlin
+enum class Tool { COMPRESS_IMAGES, TO_JPEG, TO_PNG, TO_PDF, MERGE_PDF, SHRINK_PDF, COMPRESS_VIDEO, ZIP }
+fun availableTools(items: List<ItemMeta>): List<Tool>          // in enum order
+fun outputName(tool: Tool, inputNames: List<String>): String   // already sanitised
+class ZipSource(val name: String, val open: () -> java.io.InputStream)
+fun zipTo(out: java.io.OutputStream, entries: List<ZipSource>, onProgress: (bytesRead: Long) -> Unit = {})
+```
+`availableTools` rules: empty list, or any item of kind `TEXT`/`LINK` → empty. All `image/*` → `COMPRESS_IMAGES`, `TO_JPEG` (only if some item is not `image/jpeg`), `TO_PNG` (only if some item is not `image/png`), `TO_PDF`. All `application/pdf`: two or more → `MERGE_PDF`; exactly one → `SHRINK_PDF`. Only images and PDFs with both present → `MERGE_PDF`. All `video/*` → `COMPRESS_VIDEO`. `ZIP` is added last for any non-empty file list, except a single item whose mime is `application/zip`. Mime comparison is case-insensitive.
+
+`outputName` rules (`base` = first input name without its last extension; result passed through `sanitizeFileName`): `COMPRESS_IMAGES` → `<base>-small.jpg`; `TO_JPEG` → `<base>.jpg`; `TO_PNG` → `<base>.png`; `TO_PDF` → `<base>.pdf` for one input, `images.pdf` for several; `MERGE_PDF` → `merged.pdf`; `SHRINK_PDF` → `<base>-small.pdf`; `COMPRESS_VIDEO` → `<base>-small.mp4`; `ZIP` → `<base>.zip` for one input, `files.zip` for several.
+
+`zipTo` rules: entry names are `sanitizeFileName(name)`; a repeated name becomes `a (2).txt`, `a (3).txt`; each source is opened, copied with a 64 KiB buffer and closed in turn (constant memory); `onProgress` reports the running total of bytes read as `Long`; if a source throws, the exception propagates and every opened stream is closed.
+
+- [ ] **Step 1: Write failing tests** in `ToolsTest`:
+```kotlin
+@Test fun nothingForEmptyOrText() { /* emptyList -> empty; one TEXT item -> empty; image + LINK -> empty */ }
+@Test fun imagesOfferCompressConvertPdfZip() { /* two image/jpeg -> [COMPRESS_IMAGES, TO_PNG, TO_PDF, ZIP]; one image/png -> [COMPRESS_IMAGES, TO_JPEG, TO_PDF, ZIP]; image/heic -> includes both TO_JPEG and TO_PNG */ }
+@Test fun pdfsMergeOrShrink() { /* one pdf -> [SHRINK_PDF, ZIP]; two pdfs -> [MERGE_PDF, ZIP]; pdf + image -> [MERGE_PDF, ZIP] */ }
+@Test fun videosCompress() { /* video/mp4 -> [COMPRESS_VIDEO, ZIP] */ }
+@Test fun mixedFilesOnlyZip() { /* pdf + video -> [ZIP]; a single application/zip -> empty; mime "IMAGE/JPEG" treated as image/jpeg */ }
+@Test fun outputNames() { /* ("IMG 1.heic") TO_JPEG -> "IMG 1.jpg"; COMPRESS_IMAGES ("a.png") -> "a-small.jpg"; TO_PDF one -> "a.pdf", two -> "images.pdf"; MERGE_PDF -> "merged.pdf"; SHRINK_PDF ("r.pdf") -> "r-small.pdf"; COMPRESS_VIDEO ("v.mov") -> "v-small.mp4"; ZIP one ("a.txt") -> "a.zip", two -> "files.zip"; ("../../x.png") TO_JPEG -> "x.jpg"; name without extension ("notes") ZIP -> "notes.zip" */ }
+@Test fun zipRoundTrips() { /* three sources incl. 3 MiB random bytes; read back with ZipInputStream; contents equal byte for byte */ }
+@Test fun zipMakesDuplicateNamesUnique() { /* "a.txt","a.txt","a.txt" -> entries "a.txt","a (2).txt","a (3).txt" */ }
+@Test fun zipSanitisesEntryNames() { /* "../../evil.txt" -> entry "evil.txt" */ }
+@Test fun zipProgressReachesTotal() { /* last callback == sum of source sizes; never decreases */ }
+@Test fun zipClosesSourcesWhenOneFails() { /* second source throws on read -> IOException propagates; first and second streams both closed */ }
+```
+- [ ] **Step 2:** Run `./gradlew :core:test --tests "*ToolsTest"`. Expected: compilation fails.
+- [ ] **Step 3:** Implement `Tools.kt`.
+- [ ] **Step 4:** Run `./gradlew :core:test`. Expected: every core test passes.
+- [ ] **Step 5:** Commit: `feat(core): tool availability rules, output names, zip`.
+
+### Task 15: Tools on the Stage (app)
+
+**Files:** Create `tools/ToolRunner.kt`, `tools/ImageTools.kt`, `tools/PdfTools.kt`, `tools/VideoTools.kt`, `stage/ToolsBranch.kt`, `app/src/main/res/xml/file_paths.xml`; modify `StageScreen.kt`, `StageViewModel.kt`, `SeamService.kt`, `AndroidManifest.xml`, `gradle/libs.versions.toml`, `app/build.gradle.kts`.
+
+**Consumes:** `Tool`, `availableTools`, `outputName`, `zipTo`, `OutItem`, `Card`, `CardSource`, the MediaStore save logic from `MediaStoreInbox`.
+
+**Produces:**
+```kotlin
+class ToolFailed(message: String) : Exception(message)
+class ToolRunner(context: Context) {
+    /** Runs off the main thread; returns the new card items; throws ToolFailed. Cancellable. */
+    suspend fun run(tool: Tool, items: List<OutItem>, onProgress: (Float) -> Unit): List<OutItem>
+    fun clearOld()        // deletes files in cacheDir/tools older than 24 h
+}
+// in StageViewModel:
+val tools: StateFlow<List<Tool>>            // availableTools(current card's metas)
+val toolProgress: StateFlow<Float?>         // null when idle
+val toolMessage: StateFlow<String?>         // one-line result or failure text
+fun applyTool(tool: Tool)                   // replaces the card with the result
+fun saveCard()                              // only for a tool-result card
+```
+Libraries (latest stable, added to the version catalog): `com.tom-roush:pdfbox-android` for merging PDFs; `androidx.media3:media3-transformer` (with its required companions) for video. Everything else uses the platform (`ImageDecoder`/`BitmapFactory`, `android.graphics.pdf.PdfDocument`, `PdfRenderer`).
+
+Rules:
+- **Node and branch.** A `Tools` node sits on the portal row immediately left of `New device`. It is dimmed and inert when `tools` is empty. Tapping it replaces the portal row with a branch (same drawing as `BranchView`) with one labelled end per tool, labels: `Compress`, `To JPEG`, `To PNG`, `To PDF`, `Merge PDF`, `Shrink PDF`, `Compress video`, `Zip`. Tapping an end calls `applyTool` and returns to the portal row; the tapped node shows ring progress while `toolProgress` is not null. Back while a tool runs cancels it and keeps the original card.
+- **Result card.** On success the card becomes the result: label = new file name (or `N files`), with a caption `<before size> → <after size>` in human-readable units. A `Save` button appears beside `+ Files` only for a tool-result card; it copies each result into `Pictures/SeamShare`, `Movies/SeamShare` or `Download/SeamShare` by mime (reuse the inbox's MediaStore insert; do not add a Shelf row) and shows `Saved`. Flinging a result card sends it exactly like any other card.
+- **Failure.** Any exception → card unchanged, `toolMessage` = `Couldn't <label lower-case>`; a password-protected PDF → `PDF is locked`. No partial output file is left.
+- **Output.** Results are written to `cacheDir/tools/<uuid>/<outputName(...)>` and exposed through a `FileProvider` with authority `dev.seamshare.files`; `OutItem.uri` is the provider URI, `body` is a `Stream` over the file, `meta.size` is the real file length. `SeamService` calls `clearOld()` on start.
+- **Per tool.**
+  - `COMPRESS_IMAGES` (each image): decode honouring EXIF orientation, scale down so the long side is at most 2560 px (never up), encode JPEG quality 80. If the output is not smaller than the input keep the original item; if none got smaller, `toolMessage` = `Already small`.
+  - `TO_JPEG` / `TO_PNG` (each image): re-encode at full resolution, JPEG quality 92 on white for transparent sources; items already in the target format pass through unchanged.
+  - `TO_PDF`: one `PdfDocument`, one page per image in card order, page sized to the image scaled to fit A4 at 150 dpi (1240 × 1754 px) keeping its aspect ratio.
+  - `MERGE_PDF`: images are first turned into single-page PDFs as in `TO_PDF`, then all inputs are merged in card order with PdfBox `PDFMergerUtility`, using temp-file-backed memory settings.
+  - `SHRINK_PDF`: render each page with `PdfRenderer` at 150 dpi (long side capped at 2000 px), write as JPEG quality 70 pages into a `PdfDocument`. After success append ` · pages are now images` to the caption. If the output is not smaller keep the original and show `Already small`.
+  - `COMPRESS_VIDEO`: Media3 `Transformer` to H.264 + AAC in MP4, short side at most 720 px (never up); progress from the transformer; cancel on coroutine cancellation.
+  - `ZIP`: `zipTo` over the items' streams into the output file.
+- **Memory.** One bitmap or page in memory at a time; recycle after use; sizes as `Long`.
+
+- [ ] **Step 1:** Add the libraries, the `FileProvider` (manifest + `file_paths.xml` for `cache-path tools/`), and implement `ToolRunner` with the three helpers.
+- [ ] **Step 2:** Implement `ToolsBranch`, the view-model members, the `Tools` node, result caption and `Save`.
+- [ ] **Step 3:** Run `./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug`. Expected: BUILD SUCCESSFUL.
+- [ ] **Step 4: Verify on two phones.** Expected: with nothing on the card `Tools` is dim; pick three photos → `Tools` → `To PDF` → card reads `images.pdf` with sizes, fling → a 3-page PDF opens on the other phone; pick a 10 MB photo → `Compress` → smaller size shown, fling delivers a JPEG that opens; a PNG → `To JPEG` arrives as `.jpg`; two PDFs → `Merge PDF` → `merged.pdf` has all pages in order; one scanned PDF → `Shrink PDF` gets smaller and the caption says pages are now images; a one-minute 1080p video → `Compress video` shows progress, result plays and is smaller; a PDF plus a video → only `Zip`, and the zip opens with both inside; `Save` puts the result in the right SeamShare folder and nothing is sent; Back during `Compress video` restores the original card; a password-protected PDF in `Merge PDF` shows `PDF is locked`.
+- [ ] **Step 5:** Commit: `feat(app): on-phone tools — compress, convert, merge, zip`.
+
+### Task 16: Hologram pass, checklist, full run
 
 **Files:** Modify `ui/Holo.kt` and the screens that use it; create `docs/manual-checklist.md`; modify the spec's status line.
 
 - [ ] **Step 1:** Apply one consistent look through `Holo`: `Glass` scrim, 1 dp `Cyan` outlines with a soft outer glow, a rotating segmented portal ring, a pulsing orb, card frame with clipped corners, monospace captions. Animate: Stage fade-in 150 ms; card into portal 250 ms with shrink and fade; branch lines growing 400 ms; arrival ring 300 ms. First pass only; refinement is a later round per the spec.
-- [ ] **Step 2:** Write `docs/manual-checklist.md`: every "Verify on two phones" expectation from Tasks 7 to 13 as a checkbox list grouped by task, plus: receive with the app swiped away from recents; receive after reboot; both phones named identically still pair and show as separate entries; rename a trusted phone and see the new name on the other within 30 seconds.
+- [ ] **Step 2:** Write `docs/manual-checklist.md`: every "Verify on two phones" expectation from Tasks 7 to 15 as a checkbox list grouped by task, plus: receive with the app swiped away from recents; receive after reboot; both phones named identically still pair and show as separate entries; rename a trusted phone and see the new name on the other within 30 seconds.
 - [ ] **Step 3:** Run `./gradlew clean :core:test :app:testDebugUnitTest :app:assembleDebug`. Expected: BUILD SUCCESSFUL.
 - [ ] **Step 4:** Install the fresh APK on both phones and run the whole checklist. Record each result in the checklist file; fix anything that fails before continuing.
 - [ ] **Step 5:** Change the spec's status line to `Status: implemented (v1)`. Commit: `feat: hologram visual pass and manual checklist`.
