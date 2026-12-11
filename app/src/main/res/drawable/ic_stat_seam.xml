@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status-bar icon: two overlapping rings (two phones joined at a seam). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M9,5a7,7 0,1 0,0 14a7,7 0,1 0,0 -14zM9,7a5,5 0,1 1,0 10a5,5 0,1 1,0 -10zM15,5a7,7 0,1 0,0 14a7,7 0,1 0,0 -14zM15,7a5,5 0,1 1,0 10a5,5 0,1 1,0 -10z" />
+</vector>

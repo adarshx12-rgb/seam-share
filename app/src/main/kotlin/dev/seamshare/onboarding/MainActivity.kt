@@ -3,25 +3,29 @@ package dev.seamshare.onboarding
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+import dev.seamshare.service.graph
 
 class MainActivity : ComponentActivity() {
+    /** Bumped on every resume so the screen re-reads permission states changed in system settings. */
+    private var resumes by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge() // targetSdk 37 draws edge to edge; the screen pads itself by the window insets
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(text = "SeamShare", style = MaterialTheme.typography.headlineMedium)
-                    }
-                }
+                OnboardingScreen(graph = graph, refreshKey = resumes)
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumes++
     }
 }

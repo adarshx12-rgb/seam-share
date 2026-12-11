@@ -1,7 +1,43 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!--
+    Foreground-service type: connectedDevice.
+    SeamService is a long-running HTTP server plus mDNS advertising and browsing, so this phone can
+    exchange items with other phones on the same Wi-Fi. The user turns it on, and it restarts at boot.
+    - connectedDevice covers "interactions with external devices that require a ... network
+      connection". It has no time limit. Apps targeting Android 15+ may still start it from
+      BOOT_COMPLETED, which they may not do for dataSync, mediaPlayback, phoneCall, mediaProjection,
+      camera or microphone.
+    - Its runtime prerequisite on Android 14+ is met by declaring CHANGE_WIFI_MULTICAST_STATE.
+    - Not dataSync: it has a 6-hour daily limit on Android 15+ and cannot start at boot. Not
+      specialUse: a fitting type exists.
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
+    <!-- The HTTP server and client. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Android 17+ (targetSdk 37) blocks all LAN traffic, mDNS/NsdManager included, without this
+         runtime permission (NEARBY_DEVICES group). It is requested in onboarding. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- ConnectivityManager callback that tracks the Wi-Fi network and its IPv4 address. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- WifiManager.MulticastLock while the service runs, so mDNS packets are not filtered.
+         It also meets the connectedDevice prerequisite. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- The ongoing "SeamShare is on" notification (runtime permission on Android 13+). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Start SeamService after a reboot when SeamShare was left on. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- The orb and overlays (later tasks); onboarding asks for it and the master switch needs it. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Lets onboarding show the system's one-tap "stop optimising battery usage" dialog: some phone
+         makers kill background services otherwise, and receiving needs this service alive. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
     <application
+        android:name=".service.SeamApp"
         android:label="SeamShare"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
@@ -13,6 +49,19 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".service.SeamService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <receiver
+            android:name=".service.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>
