@@ -189,26 +189,32 @@ internal class SendRoute(
         val known = trust.get(req.id)
         if (known?.status == PeerStatus.BLOCKED) return HttpStatusCode.Forbidden
         val trustedSecret = known?.secret?.takeIf { known.status == PeerStatus.TRUSTED }
-        // A once-grant is only peeked at here: unauthenticated requests never touch it.
-        val secret = trustedSecret ?: once.peek(req.id) ?: return HttpStatusCode.Unauthorized
-        if (!isFresh(req.ts) ||
-            !Signer.verify(secret, req.id, req.ts, req.nonce, req.metaB64, req.sig) ||
-            !nonces.firstUse(req.id, req.nonce)
-        ) {
-            return HttpStatusCode.Unauthorized
+        // A once-grant is only peeked at here: unauthenticated requests never touch it. A TRUSTED
+        // peer may also hold one (its user answered "just this once" to a later /pair).
+        val onceSecret = once.peek(req.id)
+        if (trustedSecret == null && onceSecret == null) return HttpStatusCode.Unauthorized
+        if (!isFresh(req.ts)) return HttpStatusCode.Unauthorized
+        fun signedWith(secret: ByteArray?) =
+            secret != null && Signer.verify(secret, req.id, req.ts, req.nonce, req.metaB64, req.sig)
+        val viaOnce = when {
+            signedWith(trustedSecret) -> false // the trusted secret first: it never uses up a grant
+            signedWith(onceSecret) -> true
+            else -> return HttpStatusCode.Unauthorized
         }
-        if (known != null && trustedSecret != null) return receive(call, body, PeerInfo(req.id, known.name), req.meta)
-
+        if (!nonces.firstUse(req.id, req.nonce)) return HttpStatusCode.Unauthorized
         val onceName = onceNames.get(req.id)
+        val from = PeerInfo(req.id, known?.name ?: onceName?.name ?: req.id)
+        if (!viaOnce) return receive(call, body, from, req.meta)
+
         // Atomic: of concurrent sends under one grant only one gets past here.
         val taken = once.take(req.id)
-        if (taken == null || !taken.contentEquals(secret)) {
+        if (taken == null || !taken.contentEquals(onceSecret)) {
             taken?.let { once.restore(req.id, it) } // a newer grant than the one this request used
             return HttpStatusCode.Unauthorized
         }
         var delivered = false
         try {
-            return receive(call, body, PeerInfo(req.id, onceName?.name ?: req.id), req.meta)
+            return receive(call, body, from, req.meta)
                 .also { delivered = it == HttpStatusCode.OK }
         } finally {
             if (delivered) {

@@ -71,12 +71,9 @@ class SeamServer(private val self: PeerInfo, private val trust: TrustStore, priv
         val secret = req?.let { keys.secretWithOrNull(it.pub) }
         if (req == null || secret == null) return call.respond(HttpStatusCode.BadRequest)
 
-        val known = trust.get(req.id)
-        if (known?.status == PeerStatus.BLOCKED) return call.respond(HttpStatusCode.Forbidden)
-        if (known?.status == PeerStatus.TRUSTED) {
-            trust.trust(req.id, req.name, secret)
-            return call.answer(PairDecision.ALWAYS, keys.publicKeyB64)
-        }
+        // Ids are public, so a request claiming a TRUSTED id proves nothing: it is prompted and
+        // rate-limited like any other, and the stored entry changes only on the user's answer.
+        if (trust.get(req.id)?.status == PeerStatus.BLOCKED) return call.respond(HttpStatusCode.Forbidden)
         if (!visibleToNew()) return call.respond(HttpStatusCode.Forbidden)
         if (!limiter.tryAcquire(req.id)) return call.respond(HttpStatusCode.TooManyRequests)
 

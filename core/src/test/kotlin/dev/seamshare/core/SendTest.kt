@@ -74,9 +74,13 @@ class SendTest {
 
     @AfterEach
     fun tearDown() {
-        clients.forEach { it.close() }
-        servers.forEach { it.stop() }
-        rawServers.forEach { it.stop(0, 0) }
+        // Every close/stop runs even if an earlier one throws; the first failure is rethrown.
+        val steps = clients.map { { it.close() } } + servers.map { { it.stop() } } + rawServers.map { { it.stop(0, 0) } }
+        val errors = steps.mapNotNull { runCatching(it).exceptionOrNull() }
+        errors.firstOrNull()?.let { first ->
+            errors.drop(1).forEach(first::addSuppressed)
+            throw first
+        }
         // Whatever happened in the test, no sink may be left neither committed nor aborted.
         eventually { inbox.unsettledSinks == 0 }
     }
@@ -595,6 +599,38 @@ class SendTest {
             listOf(clientInfo, PeerInfo(clientInfo.id, clientInfo.id), PeerInfo(clientInfo.id, clientInfo.id)),
             inbox.senders,
         )
+    }
+
+    // ---- a /pair claiming a trusted id -------------------------------------------------------
+
+    @Test
+    fun unansweredPairClaimingTrustedIdLeavesTheRealPeerWorking() {
+        trustClient()
+        prompter.answer = null
+        val target = startServer()
+
+        assertEquals(PairResult.NoAnswer, runBlocking { client().pair(target) }) // same id, attacker's key
+
+        assertArrayEquals(secret, trust.get(clientInfo.id)!!.secret)
+        assertEquals(SendResult.OK, sendText(target, "still me"))
+        assertEquals(listOf(clientInfo), inbox.senders)
+    }
+
+    @Test
+    fun trustedPeerAnsweredOnceSendsWithEitherSecret() {
+        trustClient(name = "Trusted Name")
+        prompter.answer = PairDecision.ONCE
+        val target = startServer()
+        val r = runBlocking { client().pair(target) } as PairResult.Allowed
+
+        assertEquals(SendResult.OK, sendText(target, "old key", key = secret))
+        assertNotNull(once.peek(clientInfo.id)) // the trusted secret did not use up the grant
+        assertEquals(SendResult.OK, sendText(target, "once key", key = r.secret))
+        assertEquals(SendResult.REJECTED, sendText(target, "once key again", key = r.secret))
+        assertEquals(SendResult.OK, sendText(target, "old key again", key = secret))
+
+        assertEquals(listOf("old key", "once key", "old key again"), inbox.texts)
+        assertTrue(inbox.senders.all { it == PeerInfo(clientInfo.id, "Trusted Name") })
     }
 
     // ---- header hygiene ----------------------------------------------------------------------

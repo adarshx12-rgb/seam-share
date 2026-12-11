@@ -48,6 +48,25 @@ sealed interface ItemBody {
 
 enum class SendResult { OK, REJECTED, FAILED }     // REJECTED = 401/403, FAILED = network, timeout, 5xx
 
+/**
+ * Turns a received 200 `/pair` reply into a result. [secretWith] derives the shared secret from
+ * the server's public key (null if the key is unusable). A reply that was received but cannot be
+ * used is [PairResult.Refused], even if checking it throws unexpectedly (e.g. a crypto provider's
+ * [java.security.ProviderException]).
+ */
+internal fun pairResultOf(body: ByteArray, secretWith: (String) -> ByteArray?): PairResult {
+    if (body.size > MAX_PAIR_BODY) return PairResult.Refused
+    val res = decodeOrNull(body, PairResponse.serializer()) ?: return PairResult.Refused
+    if (!isValidPeerField(res.id) || !isValidPeerField(res.name)) return PairResult.Refused
+    if (res.decision == PairDecision.BLOCK) return PairResult.Blocked
+    val secret = try {
+        secretWith(res.pub)
+    } catch (_: RuntimeException) {
+        null
+    } ?: return PairResult.Refused
+    return PairResult.Allowed(PeerInfo(res.id, res.name), secret, always = res.decision == PairDecision.ALWAYS)
+}
+
 /** Talks to other phones' [SeamServer]s. */
 class SeamClient(private val self: PeerInfo, private val clock: Clock) {
     private val http = HttpClient(CIO) {
@@ -75,7 +94,7 @@ class SeamClient(private val self: PeerInfo, private val clock: Clock) {
             when (response.status) {
                 HttpStatusCode.OK -> {
                     val body = response.bodyAsChannel().readBuffer(MAX_PAIR_BODY + 1L).readByteArray()
-                    allowedOrRefused(keys, body)
+                    pairResultOf(body, keys::secretWithOrNull)
                 }
                 HttpStatusCode.RequestTimeout -> PairResult.NoAnswer
                 else -> PairResult.Refused
@@ -151,14 +170,6 @@ class SeamClient(private val self: PeerInfo, private val clock: Clock) {
         }
     }
 
-    private fun allowedOrRefused(keys: KeyAgreement, body: ByteArray): PairResult {
-        if (body.size > MAX_PAIR_BODY) return PairResult.Refused
-        val res = decodeOrNull(body, PairResponse.serializer()) ?: return PairResult.Refused
-        if (!isValidPeerField(res.id) || !isValidPeerField(res.name)) return PairResult.Refused
-        if (res.decision == PairDecision.BLOCK) return PairResult.Blocked
-        val secret = keys.secretWithOrNull(res.pub) ?: return PairResult.Refused
-        return PairResult.Allowed(PeerInfo(res.id, res.name), secret, always = res.decision == PairDecision.ALWAYS)
-    }
 
     /**
      * A request body of exactly [contentLength] bytes read from [open] in chunks of up to 64 KiB.

@@ -49,9 +49,13 @@ class PairingTest {
 
     @AfterEach
     fun tearDown() {
-        clients.forEach { it.close() }
-        servers.forEach { it.stop() }
-        rawServers.forEach { it.stop(0, 0) }
+        // Every close/stop runs even if an earlier one throws; the first failure is rethrown.
+        val steps = clients.map { { it.close() } } + servers.map { { it.stop() } } + rawServers.map { { it.stop(0, 0) } }
+        val errors = steps.mapNotNull { runCatching(it).exceptionOrNull() }
+        errors.firstOrNull()?.let { first ->
+            errors.drop(1).forEach(first::addSuppressed)
+            throw first
+        }
     }
 
     private fun startServer(p: PairPrompter = prompter): Endpoint {
@@ -147,11 +151,48 @@ class PairingTest {
         assertNull(trust.get(clientInfo.id))
     }
 
+    private val oldSecret = ByteArray(32) { 7 }
+
+    /** Asserts the stored entry for the client is still the original trusted one. */
+    private fun assertTrustedEntryUnchanged() {
+        val stored = trust.get(clientInfo.id)!!
+        assertEquals(PeerStatus.TRUSTED, stored.status)
+        assertArrayEquals(oldSecret, stored.secret)
+        assertEquals("Old Name", stored.name)
+    }
+
     @Test
-    fun hiddenPhoneStillAnswersTrustedPeer() {
-        val oldSecret = ByteArray(32) { 7 }
+    fun hiddenPhoneRefusesRequestClaimingTrustedId() {
         trust.trust(clientInfo.id, "Old Name", oldSecret)
         visible = false
+        val target = startServer()
+
+        assertSame(PairResult.Refused, pair(target))
+
+        assertEquals(0, prompter.askCount)
+        assertTrustedEntryUnchanged()
+    }
+
+    @Test
+    fun requestClaimingTrustedIdIsPromptedAndUnansweredChangesNothing() {
+        trust.trust(clientInfo.id, "Old Name", oldSecret)
+        prompter.answer = null
+        val target = startServer()
+
+        assertSame(PairResult.NoAnswer, pair(target))
+        assertEquals(1, prompter.askCount)
+        assertTrustedEntryUnchanged()
+
+        // Rate-limited like any device: a second claim within the window is refused unprompted.
+        prompter.answer = PairDecision.ALWAYS
+        assertSame(PairResult.Refused, pair(target))
+        assertEquals(1, prompter.askCount)
+        assertTrustedEntryUnchanged()
+    }
+
+    @Test
+    fun alwaysForTrustedIdReplacesSecretAndName() {
+        trust.trust(clientInfo.id, "Old Name", oldSecret)
         val target = startServer()
 
         val r = pair(target)
@@ -159,13 +200,48 @@ class PairingTest {
         assertInstanceOf(PairResult.Allowed::class.java, r)
         r as PairResult.Allowed
         assertTrue(r.always)
-        assertEquals(serverInfo, r.peer)
-        assertEquals(0, prompter.askCount)
+        assertEquals(1, prompter.askCount)
         val stored = trust.get(clientInfo.id)!!
         assertEquals(PeerStatus.TRUSTED, stored.status)
-        assertTrue(stored.secret!! contentEquals r.secret)
-        assertFalse(stored.secret contentEquals oldSecret)
+        assertArrayEquals(r.secret, stored.secret)
+        assertFalse(r.secret contentEquals oldSecret)
         assertEquals(clientInfo.name, stored.name)
+    }
+
+    @Test
+    fun onceForTrustedIdLeavesTrustedEntryAlone() {
+        trust.trust(clientInfo.id, "Old Name", oldSecret)
+        prompter.answer = PairDecision.ONCE
+        val target = startServer()
+
+        val r = pair(target)
+
+        assertInstanceOf(PairResult.Allowed::class.java, r)
+        r as PairResult.Allowed
+        assertFalse(r.always)
+        assertTrustedEntryUnchanged()
+        assertArrayEquals(r.secret, once.peek(clientInfo.id))
+    }
+
+    @Test
+    fun blockForTrustedIdBlocks() {
+        trust.trust(clientInfo.id, "Old Name", oldSecret)
+        prompter.answer = PairDecision.BLOCK
+        val target = startServer()
+
+        assertSame(PairResult.Blocked, pair(target))
+
+        assertEquals(PeerStatus.BLOCKED, trust.get(clientInfo.id)!!.status)
+        assertNull(trust.get(clientInfo.id)!!.secret)
+    }
+
+    @Test
+    fun unusableReplyIsRefusedEvenIfValidationThrows() {
+        val reply = """{"decision":"ALWAYS","id":"s","name":"S","pub":"${KeyAgreement().publicKeyB64}"}""".toByteArray()
+
+        val r = pairResultOf(reply) { throw java.security.ProviderException("provider failure") }
+
+        assertSame(PairResult.Refused, r)
     }
 
     @Test
