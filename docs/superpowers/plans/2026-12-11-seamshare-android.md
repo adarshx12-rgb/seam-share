@@ -209,7 +209,7 @@ class SeamClient(private val self: PeerInfo, private val clock: Clock) {
     fun close()
 }
 ```
-`POST /pair` rules, in order: malformed body → 400. Sender id BLOCKED → 403. Sender already TRUSTED → run a fresh key agreement, replace the stored secret, answer `ALWAYS` with no prompt (lets a reinstalled peer recover only if this side still trusts it; acceptable in v1). `visibleToNew()` false → 403. `limiter.tryAcquire` false → 429. Otherwise `prompter.ask`; always `limiter.release()` afterwards. `null` → 408. `BLOCK` → `trust.block`, 200 with decision `BLOCK` and empty `pub`. `ONCE` → `once.grant`. `ALWAYS` → `trust.trust`. Client side: on `ALWAYS` the caller stores the peer (Task 11 does this through `TrustStore`); `pair()` itself only returns the result.
+`POST /pair` rules, in order: malformed body → 400. Sender id BLOCKED → 403. Sender already TRUSTED → no special case (changed 2026-12-11 after review: ids are public over mDNS, so a silent re-pair let any device on the Wi-Fi take over a trusted identity); the request is handled like an unknown device and the stored secret changes only if the user answers `ALWAYS`. A reinstalled phone therefore has to be allowed again. `visibleToNew()` false → 403. `limiter.tryAcquire` false → 429. Otherwise `prompter.ask`; always `limiter.release()` afterwards. `null` → 408. `BLOCK` → `trust.block`, 200 with decision `BLOCK` and empty `pub`. `ONCE` → `once.grant`. `ALWAYS` → `trust.trust`. Client side: on `ALWAYS` the caller stores the peer (Task 11 does this through `TrustStore`); `pair()` itself only returns the result.
 
 - [ ] **Step 1: Write failing tests** (each starts a server with fakes on `127.0.0.1` and a client):
 ```kotlin
