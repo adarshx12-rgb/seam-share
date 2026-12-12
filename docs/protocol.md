@@ -170,7 +170,7 @@ A once-grant is the secret from a `ONCE` answer, kept by the receiver for the se
 - A send signed with it uses it up when the item arrives. If the item's `more` is `true`, the grant is instead renewed for another 120 seconds, for the next item of the same card. The last item of a card has `more` absent or false.
 - A send that fails (any status but 200) does not use it up.
 - Only one send at a time can use a grant. A later `ONCE` answer to the same id replaces an older grant, and `BLOCK` removes it.
-- The receiver keeps at most 100 grants.
+- One grant covers at most 100 items of a card: the 100th item uses it up even if `more` is true, and a later item is refused (401).
 - Items sent under a grant are shown as from the name given in that `/pair` request.
 
 ### Send status codes
