@@ -93,6 +93,12 @@ class PairingRulesTest {
     }
 
     @Test
+    fun busySaysTryAgainInAMinuteNotDeclined() {
+        assertEquals("Try again in a minute", pairMessage(PairResult.Busy, "Bee", cardReady = true))
+        assertEquals("Try again in a minute", pairMessage(PairResult.Busy, "Bee", cardReady = false))
+    }
+
+    @Test
     fun namesInMessagesAreShownSafely() {
         assertEquals("Unknown device declined", pairMessage(PairResult.Refused, " ", cardReady = true))
         assertEquals("Couldn't reach a�b", pairMessage(PairResult.Unreachable, "a\nb", cardReady = true))

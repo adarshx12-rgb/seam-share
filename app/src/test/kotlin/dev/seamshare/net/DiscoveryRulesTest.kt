@@ -4,6 +4,7 @@ import dev.seamshare.core.Endpoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.Inet4Address
@@ -48,11 +49,47 @@ class DiscoveryRulesTest {
     }
 
     @Test
-    fun prefersIpv4OnTheWifiNetwork() {
+    fun takesOnlyAnIpv4AddressOnTheWifiNetwork() {
         assertEquals(onWifi, pickAddress(listOf(v6, other, onWifi), wifi))
-        assertEquals(other, pickAddress(listOf(v6, other), wifi))
+        assertNull(pickAddress(listOf(v6, other), wifi)) // no fallback to an address elsewhere
         assertNull(pickAddress(listOf(v6), wifi))
+        assertNull(pickAddress(listOf(onWifi), emptyList())) // the Wi-Fi's prefixes are not known
+        assertNull(pickAddress(listOf(v4("8.8.8.8"), v4("127.0.0.1")), wifi))
         assertNull(device(txt("id" to "a", "name" to "P", "v" to "1"), addrs = listOf(v6)))
+        assertNull(device(txt("id" to "a", "name" to "P", "v" to "1"), addrs = listOf(other)))
+    }
+
+    @Test
+    fun belowTheCapEveryServiceIsTracked() {
+        val tracked = (1..31).map { "s$it" }
+        assertSame(Admission.Admit, admitService("new", tracked, { false }))
+        assertSame(Admission.Admit, admitService("s5", tracked + "s32", { false })) // already tracked
+    }
+
+    @Test
+    fun atTheCapTheNewestIsDropped() {
+        val full = (1..32).map { "s$it" }
+        assertSame(Admission.Reject, admitService("new", full, { false }))
+        assertEquals(32, MAX_TRACKED_SERVICES)
+    }
+
+    @Test
+    fun aTrustedNewcomerTakesTheNewestUntrustedPlace() {
+        val full = (1..32).map { "s$it" }
+        val trusted = setOf("friend", "s31", "s32")
+        assertEquals(Admission.Evict("s30"), admitService("friend", full, { it in trusted }))
+        // Every tracked one trusted: there is no choice, the newcomer is dropped.
+        assertSame(Admission.Reject, admitService("friend", full, { true }))
+    }
+
+    @Test
+    fun probesEvery10sWithTheScreenOnAndEvery60sWithItOff() {
+        assertTrue(probeDue(1, screenOn = true))
+        assertFalse(probeDue(1, screenOn = false))
+        assertFalse(probeDue(5, screenOn = false))
+        assertTrue(probeDue(6, screenOn = false))
+        assertEquals(60_000L, PROBE_TICK_MS * SCREEN_OFF_PROBE_TICKS)
+        assertEquals(10_000L, PROBE_TICK_MS)
     }
 
     @Test

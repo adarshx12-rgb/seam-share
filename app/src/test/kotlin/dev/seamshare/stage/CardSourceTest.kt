@@ -16,6 +16,7 @@ import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
 import dev.seamshare.core.ItemBody
 import dev.seamshare.core.Kind
+import dev.seamshare.core.sanitizeFileName
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -103,11 +104,21 @@ class CardSourceTest {
     }
 
     @Test
-    fun theRawNameIsSentAndOnlyTheLabelIsSanitised() {
+    fun theNameIsSanitisedBeforeItIsSent() {
         val card = CardSource.fromUris(context, listOf(doc("hostile"))) as Card.Ready
-        assertEquals("../../evil name.pdf", card.items.single().meta.name)
+        assertEquals("evil name.pdf", card.items.single().meta.name)
         assertEquals("evil name.pdf", card.label)
         assertEquals(Kind.FILE, card.items.single().meta.kind)
+    }
+
+    @Test
+    fun aHugeNameIsCutBeforeItIsSent() {
+        val card = CardSource.fromUris(context, listOf(doc("longname"))) as Card.Ready
+        val sent = card.items.single().meta.name
+        assertEquals(sanitizeFileName("a".repeat(5_000) + ".pdf"), sent)
+        assertTrue(sent.length < 5_000)
+        assertTrue(sent.isNotBlank())
+        assertEquals(sent, sanitizeFileName(sent)) // what the receiver will make of it
     }
 
     @Test
@@ -295,7 +306,7 @@ class CardSourceTest {
         assertEquals(Card.Unreadable(REFUSED_SHARE), CardSource.fromShareIntent(context, sendMultiple(listOf(mine, doc("unopenable")))))
     }
 
-    // --- media files handed over by a share or the clipboard (a confused deputy) ---
+    // --- media files handed over by a share or the clipboard ---
 
     /** [FakeDocs] standing in for MediaStore (`photo` is another app's; `saved` is SeamShare's own). */
     private fun media(path: String): Uri {
@@ -304,57 +315,15 @@ class CardSourceTest {
     }
 
     @Test
-    fun onlyMediaStoreUrisAreCheckedForTheSendersAccess() {
-        assertTrue(isMediaStoreUri("media"))
-        assertTrue(isMediaStoreUri("0@media")) // as ContentResolver reads it
-        assertFalse(isMediaStoreUri("com.android.providers.downloads.documents"))
-        assertFalse(isMediaStoreUri("media.example"))
-        assertFalse(isMediaStoreUri(null))
+    fun aPhotoSeamShareReceivedCanBeSharedBackFromTheGallery() {
+        assertEquals("received.jpg", (CardSource.fromShareIntent(context, send(media("saved"))) as Card.Ready).label)
+        assertEquals("photo.jpg", (CardSource.fromShareIntent(context, send(media("photo"))) as Card.Ready).label)
     }
 
     @Test
-    fun aNoFromAndroidAlwaysRefuses() {
-        val ownerNeverAsked = { error("the owner is not looked up") }
-        assertFalse(mediaUriAllowed(callerCanRead = false, conclusive = true, ownerNeverAsked, "dev.seamshare"))
-        assertFalse(mediaUriAllowed(callerCanRead = false, conclusive = false, ownerNeverAsked, "dev.seamshare"))
-    }
-
-    @Test
-    fun aYesFromTheFullCheckDecides() {
-        assertTrue(mediaUriAllowed(callerCanRead = true, conclusive = true, { error("the owner is not looked up") }, "dev.seamshare"))
-    }
-
-    @Test
-    fun aYesFromTheShallowCheckStillRefusesMediaFilesSeamShareSaved() {
-        assertFalse(mediaUriAllowed(callerCanRead = true, conclusive = false, { "dev.seamshare" }, "dev.seamshare"))
-        assertTrue(mediaUriAllowed(callerCanRead = true, conclusive = false, { "com.google.android.GoogleCamera" }, "dev.seamshare"))
-    }
-
-    @Test
-    fun otherwiseMediaFilesSeamShareSavedAreRefused() {
-        assertFalse(mediaUriAllowed(callerCanRead = null, conclusive = false, { "dev.seamshare" }, "dev.seamshare"))
-        assertTrue(mediaUriAllowed(callerCanRead = null, conclusive = false, { "com.google.android.GoogleCamera" }, "dev.seamshare"))
-        assertTrue(mediaUriAllowed(callerCanRead = null, conclusive = false, { null }, "dev.seamshare")) // no owner recorded
-    }
-
-    @Test
-    fun aSharedMediaFileFollowsTheSendersAccess() {
-        val saved = media("saved")
-        val theirs = media("photo")
-        val shallowYes = CallerAccess(conclusive = false) { true }
-        val fullYes = CallerAccess(conclusive = true) { true }
-        val no = CallerAccess(conclusive = true) { false }
-        assertEquals(Card.Unreadable(REFUSED_SHARE), CardSource.fromShareIntent(context, send(saved), shallowYes))
-        assertEquals(Card.Unreadable(REFUSED_SHARE), CardSource.fromShareIntent(context, send(saved), caller = null))
-        assertEquals("received.jpg", (CardSource.fromShareIntent(context, send(saved), fullYes) as Card.Ready).label)
-        assertEquals("photo.jpg", (CardSource.fromShareIntent(context, send(theirs), shallowYes) as Card.Ready).label)
-        assertEquals(Card.Unreadable(REFUSED_SHARE), CardSource.fromShareIntent(context, send(theirs), no))
-    }
-
-    @Test
-    fun aMediaFileSeamShareSavedOnTheClipboardShowsTheEmptyHint() {
+    fun aMediaFileSeamShareSavedOnTheClipboardIsTaken() {
         clipboardUri(media("saved"))
-        assertSame(Card.None, CardSource.fromClipboard(context)) // only a share says it was refused
+        assertEquals("received.jpg", (CardSource.fromClipboard(context) as Card.Ready).label)
     }
 
     private fun outgoing(): Set<String> = File(context.cacheDir, "outgoing").list().orEmpty().toSet()
@@ -448,7 +417,7 @@ class BlockingStream : InputStream() {
 }
 
 /**
- * Documents: `photo` (5 bytes), `hostile` (a path in its name), `nosize` (no SIZE), `broken`
+ * Documents: `photo` (5 bytes), `hostile` (a path in its name), `longname` (a 5,000-char name), `nosize` (no SIZE), `broken`
  * (query throws), `unopenable`, `gonephoto` (an image that cannot be opened), `saved` (an image
  * whose MediaStore owner is SeamShare itself).
  */
@@ -458,6 +427,7 @@ class FakeDocs : ContentProvider() {
     private val docs = mapOf(
         "photo" to Doc("photo.jpg", 5, "image/jpeg", "hello".toByteArray(), owner = "com.example.camera"),
         "hostile" to Doc("../../evil name.pdf", 3, "application/pdf", "pdf".toByteArray()),
+        "longname" to Doc("a".repeat(5_000) + ".pdf", 3, "application/pdf", "pdf".toByteArray()),
         "nosize" to Doc("clip.mp4", null, "video/mp4", "hello video".toByteArray()),
         "unopenable" to Doc("locked.bin", 3, "application/octet-stream", ByteArray(3)),
         "gonephoto" to Doc("gone.jpg", 3, "image/jpeg", ByteArray(3)),

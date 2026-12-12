@@ -104,11 +104,11 @@ class ArrivalOverlay(
     private var thumbnailSignal: CancellationSignal? = null
 
     /**
-     * Shows [item], stacking it on a card already shown. False if it must not or cannot be shown
+     * Shows [item] ([copied]: a text or link is on the clipboard), stacking it on a card already shown. False if it must not or cannot be shown
      * (see [arrivalRoute], checked here on the main thread; or the window was refused): then any
      * card shown leaves, and the caller notifies instead.
      */
-    fun show(item: ShelfItem): Boolean {
+    fun show(item: ShelfItem, copied: Boolean = true): Boolean {
         val route = arrivalRoute(phoneIsAway(app), Settings.canDrawOverlays(app), PairPromptOverlay.cardOnScreen())
         if (route != ArrivalRoute.OVERLAY) {
             dismiss() // a card left over (locked meanwhile, permission revoked) would hide later arrivals
@@ -116,7 +116,7 @@ class ArrivalOverlay(
         }
         if (root == null && !attach()) return false
         val count = stack.push()
-        bind(item, count)
+        bind(item, count, copied)
         linger.delayMs = lingerMs(
             app.getSystemService(AccessibilityManager::class.java).getRecommendedTimeoutMillis(
                 ARRIVAL_LINGER_MS.toInt(),
@@ -245,10 +245,10 @@ class ArrivalOverlay(
 
     // --- the card's content ---
 
-    private fun bind(item: ShelfItem, count: Int) {
+    private fun bind(item: ShelfItem, count: Int, copied: Boolean) {
         val cardView = card ?: return
         stopThumbnail()
-        val model = arrivalCard(item)
+        val model = arrivalCard(item, copied)
         val ctx = cardView.context
         cardView.removeAllViews()
 

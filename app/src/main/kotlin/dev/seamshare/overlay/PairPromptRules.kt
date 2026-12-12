@@ -19,6 +19,9 @@ internal const val SAME_NAME_LINE = "Another trusted phone has this name"
 /** Below Android 12 a locked phone's notification cannot ask for an unlock before an answer. */
 internal const val UNLOCK_TO_ANSWER = "Unlock to answer"
 
+/** Said on the request card when a tap on it was dropped because another app's window covered it. */
+internal const val OBSCURED_HINT = "Another app is covering this — close it or swipe this away"
+
 /** The prompt's question, with the requester's name made safe to show. */
 internal fun promptQuestion(from: PeerInfo): String = "Allow ${displayName(from.name)} to share with this phone?"
 

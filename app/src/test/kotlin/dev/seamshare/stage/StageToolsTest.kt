@@ -175,6 +175,37 @@ class StageToolsTest {
     }
 
     @Test
+    fun aStackOverflowOrOutOfMemoryFromAToolIsItsFailureText() {
+        val (photo, file) = cached("a.png", 100)
+        val vm = vmWith(photo)
+        val before = vm.card.value
+        deps.tool = { _, _, _ -> throw StackOverflowError() }
+        vm.applyTool(Tool.COMPRESS_IMAGES)
+        vm.finish()
+        assertEquals("Couldn't compress", vm.toolMessage.value)
+        assertSame(before, vm.card.value)
+        deps.toolRuns.clear()
+        deps.tool = { _, _, _ -> throw OutOfMemoryError() }
+        vm.applyTool(Tool.COMPRESS_IMAGES)
+        vm.finish()
+        assertEquals("Couldn't compress", vm.toolMessage.value)
+        assertTrue(file.exists())
+    }
+
+    @Test
+    fun anyOtherErrorFromAToolSaysSomethingWentWrongAndKeepsTheCard() {
+        val vm = vmWith(cached("a.pdf", 10, "application/pdf").first, cached("b.pdf", 10, "application/pdf").first)
+        val before = vm.card.value
+        deps.tool = { _, _, _ -> throw NoClassDefFoundError("org/bouncycastle/x") }
+        vm.applyTool(Tool.MERGE_PDF)
+        idleUntil { vm.toolMessage.value != null }
+        assertEquals("Something went wrong", vm.toolMessage.value)
+        assertSame(before, vm.card.value)
+        idleUntil { !vm.toolActive.value && vm.toolProgress.value == null }
+        assertTrue(vm.acceptsLaunch())
+    }
+
+    @Test
     fun aLockedPdfSaysSo() {
         val vm = vmWith(cached("a.pdf", 10, "application/pdf").first, cached("b.pdf", 10, "application/pdf").first)
         deps.tool = { _, _, _ -> throw ToolFailed("PDF is locked") }
@@ -396,6 +427,35 @@ class StageToolsTest {
         assertSame(before, vm.card.value)
         assertTrue(vm.acceptsLaunch()) // the Stage is idle again, still present
         assertTrue(file.exists())
+    }
+
+    @Test
+    fun backStopsAToolUntilItWasAskedToStopThenLeaves() {
+        val (photo, _) = cached("a.png", 100)
+        val vm = vmWith(photo)
+        val started = CountDownLatch(1)
+        val windDown = CountDownLatch(1)
+        // A tool that takes a while to stop: it waits for the test after its cancellation.
+        deps.tool = { _, _, _ ->
+            started.countDown()
+            try {
+                awaitCancellation()
+            } finally {
+                windDown.await(5, TimeUnit.SECONDS)
+            }
+        }
+        vm.applyTool(Tool.COMPRESS_IMAGES)
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        assertTrue(vm.toolActive.value)
+        assertTrue(backStopsTool(vm.toolActive.value, vm.toolStopping.value))
+        vm.cancelTool() // the first Back
+        assertTrue(vm.toolStopping.value) // `Stopping…`
+        assertTrue(vm.toolActive.value) // still winding down …
+        assertFalse(backStopsTool(vm.toolActive.value, vm.toolStopping.value)) // … so a second Back leaves the Stage
+        windDown.countDown()
+        idleUntil { !vm.toolActive.value }
+        assertFalse(vm.toolStopping.value)
+        assertEquals("Stopping…", STOPPING)
     }
 
     @Test

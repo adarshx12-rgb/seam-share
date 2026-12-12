@@ -54,7 +54,8 @@ import kotlin.coroutines.CoroutineContext
  *
  * Unlocked with the screen on, it is a card at the top of the screen in an overlay window that
  * takes touches but never focus (the keyboard stays with the app); its answers stay disabled for
- * [ANSWER_ARM_MS] after it appears and ignore touches through other windows. Locked, with the
+ * [ANSWER_ARM_MS] after it appears and ignore touches through another window lying over them (the
+ * card then says [OBSCURED_HINT]). Locked, with the
  * screen off, or without the overlay permission, it is a high-importance notification whose
  * actions reach [PairPromptReceiver] with a random per-request token; see [promptForm] (on a
  * locked Android 10–11 phone it offers only `Block`, and unlocking brings up the card). A swipe,
@@ -338,20 +339,31 @@ class PairPromptOverlay(
         request.hints.forEach { hint ->
             card.addView(text(hint, 13f).apply { setTextColor(Holo.Alert.toArgb()); setPadding(0, dp(6f), 0, 0) })
         }
+        // Said once a tap was dropped because another app's window covered the card.
+        val covered = text(OBSCURED_HINT, 13f).apply {
+            setTextColor(Holo.Alert.toArgb())
+            setPadding(0, dp(6f), 0, 0)
+            visibility = View.GONE
+        }
+        card.addView(covered)
         val buttons = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8f), 0, 0) }
         val answers = listOf("Just this once" to PairDecision.ONCE, "Always trust" to PairDecision.ALWAYS, "Block" to PairDecision.BLOCK)
         request.buttons = answers.map { (label, decision) ->
-            Button(ctx, null, android.R.attr.borderlessButtonStyle).apply {
+            object : Button(ctx, null, android.R.attr.borderlessButtonStyle) {
+                // filterTouchesWhenObscured drops a touch whose window is wholly hidden under
+                // another app's (FLAG_WINDOW_IS_OBSCURED); one only partly overlapped elsewhere
+                // (chat heads, edge handles) is the user's own tap and goes through. A dropped tap says why.
+                override fun onFilterTouchEventForSecurity(event: MotionEvent): Boolean =
+                    super.onFilterTouchEventForSecurity(event).also { kept -> if (!kept) covered.visibility = View.VISIBLE }
+            }.apply {
                 text = label
                 isAllCaps = false
                 setTextColor(cyan)
                 minHeight = dp(48f)
-                // Disabled until armed; and a tap through another window (fully or partly over this
-                // one) is not the user's answer.
+                // Disabled until armed; and a tap through another window lying over this one is not the user's answer.
                 isEnabled = false
                 alpha = DISARMED_ALPHA
                 filterTouchesWhenObscured = true
-                setOnTouchListener { _, ev -> ev.flags and OBSCURED_FLAGS != 0 }
                 setOnClickListener { answer(decision) }
             }.also { buttons.addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
         }
@@ -439,9 +451,6 @@ class PairPromptOverlay(
         private const val DISMISS = "DISMISS"
         private const val TAG = "SeamPrompt"
         private const val DISARMED_ALPHA = 0.4f
-
-        /** A touch that went through another window lying over the card, fully or in part. */
-        private const val OBSCURED_FLAGS = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
 
         /** Prompts are throttled per process, whichever service instance asks. */
         private val sharedThrottle = PromptThrottle(SystemClock::elapsedRealtime)

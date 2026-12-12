@@ -131,4 +131,16 @@ class OrbRulesTest {
         // ...but another device next to it still does.
         assertFalse(orbDimmed(listOf(near("c", visible = true), near("d", visible = true)), known))
     }
+
+    @Test
+    fun thePulseRunsThreeWholeCyclesEachTimeTheOrbLightsUp() {
+        assertEquals(3, ORB_PULSE_CYCLES)
+        assertEquals(5, pulseRepeatCount(3)) // six halves: bright → faint → bright, three times
+        assertEquals(1, pulseRepeatCount(1))
+        assertTrue(orbPulses(lit = true, onScreen = true, animationsOn = true, spent = false))
+        assertFalse(orbPulses(lit = true, onScreen = true, animationsOn = true, spent = true)) // done until lit again
+        assertFalse(orbPulses(lit = false, onScreen = true, animationsOn = true, spent = false))
+        assertFalse(orbPulses(lit = true, onScreen = false, animationsOn = true, spent = false))
+        assertFalse(orbPulses(lit = true, onScreen = true, animationsOn = false, spent = false))
+    }
 }

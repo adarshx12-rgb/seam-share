@@ -11,6 +11,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -61,13 +62,14 @@ private const val DRIFT_X = 0.25f
 /**
  * The night sky behind the onboarding screen, and faintly behind the Stage: one canvas of
  * slowly drifting cyan particles, near ones bigger and brighter. It moves only while the screen
- * is started (visible) and animations are on; with animations off it is a still field.
- * [count] particles, at most [maxAlpha] bright.
+ * is started (visible) and animations are on; with animations off it is a still field, and it
+ * holds still while [LocalMotionPaused] (a send or a tool under way). [count] particles, at most
+ * [maxAlpha] bright. Drawn in its own layer, so its frames redraw nothing else.
  */
 @Composable
 fun CosmosBackground(modifier: Modifier = Modifier, count: Int = Holo.COSMOS_PARTICLES, maxAlpha: Float = 0.55f) {
     val particles = remember(count) { seedParticles(count, Holo.COSMOS_SEED) }
-    val moving = rememberMotion()
+    val moving = rememberMotion() && !LocalMotionPaused.current
     // Bumped every frame while drifting; read only when drawing, so no recomposition.
     var frame by remember { mutableLongStateOf(0L) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -85,7 +87,7 @@ fun CosmosBackground(modifier: Modifier = Modifier, count: Int = Holo.COSMOS_PAR
             }
         }
     }
-    Canvas(modifier.fillMaxSize()) {
+    Canvas(modifier.fillMaxSize().graphicsLayer()) {
         if (frame < 0) return@Canvas // never: reading the frame redraws the field on every step
         val near = 2.dp.toPx()
         val far = 0.6.dp.toPx()

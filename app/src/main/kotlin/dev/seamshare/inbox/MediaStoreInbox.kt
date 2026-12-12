@@ -49,17 +49,23 @@ import java.io.OutputStream
  * never drops; the server's threads only enqueue. [text] waits for its row; [FileSink.commit] and
  * [failed] do not.
  */
-class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, private val clock: Clock) : Inbox {
+class MediaStoreInbox(
+    context: Context,
+    private val shelf: ShelfRepository,
+    private val clock: Clock,
+    /** Free bytes in shared storage; a parameter for tests. */
+    private val freeBytes: () -> Long = { sharedStorageFreeBytes(context) },
+) : Inbox {
     private val context = context.applicationContext
     private val resolver: ContentResolver = this.context.contentResolver
 
-    private val arrivalsOut = MutableSharedFlow<ShelfItem>(
+    private val arrivalsOut = MutableSharedFlow<Arrival>(
         extraBufferCapacity = ARRIVALS_BUFFER,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
 
     /** One emission per item received OK, after its Shelf row is stored (with its row id). */
-    val arrivals: SharedFlow<ShelfItem> = arrivalsOut.asSharedFlow()
+    val arrivals: SharedFlow<Arrival> = arrivalsOut.asSharedFlow()
 
     private class Record(val item: ShelfItem, val copy: Boolean, val done: CompletableDeferred<Unit>?)
 
@@ -83,8 +89,13 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
         done.await()
     }
 
-    /** Inserts a pending MediaStore row; throws [IOException] when it or its stream cannot be created. */
+    /**
+     * Inserts a pending MediaStore row; throws [IOException] when it or its stream cannot be
+     * created, and before that when the declared size would leave less than [RECEIVE_RESERVE_BYTES]
+     * free (the server then answers 507 without reading the body).
+     */
     override fun openFile(from: PeerInfo, meta: ItemMeta): FileSink {
+        if (!roomFor(meta.size, freeBytes())) throw IOException("not enough free space")
         val name = sanitizeFileName(meta.name)
         val mime = chooseMime(meta.mime, name)
         val pending = createPendingMedia(resolver, name, mime)
@@ -148,8 +159,8 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
     private suspend fun store(r: Record) {
         try {
             val stored = r.item.copy(rowId = shelf.add(r.item))
-            if (r.copy) copyToClipboard(stored)
-            if (stored.state == ShelfState.OK) arrivalsOut.tryEmit(stored) // never refused: drops the oldest
+            val copied = r.copy && copyToClipboard(stored)
+            if (stored.state == ShelfState.OK) arrivalsOut.tryEmit(Arrival(stored, copied)) // never refused: drops the oldest
             r.done?.complete(Unit)
         } catch (e: Exception) {
             Log.w(TAG, "cannot record a received item", e)
@@ -157,10 +168,14 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
         }
     }
 
-    /** Some phones refuse clipboard writes from the background; the item is still on the Shelf. */
-    private fun copyToClipboard(item: ShelfItem) {
-        val text = item.text ?: return
-        try {
+    /**
+     * Puts a received text on the clipboard; false if it did not take it (some phones refuse
+     * clipboard writes from the background, and a big text is over the clip's size limit). The
+     * item is on the Shelf either way.
+     */
+    private fun copyToClipboard(item: ShelfItem): Boolean {
+        val text = item.text ?: return false
+        return try {
             // A peer-supplied link is attached as a URI only when it is a web address: a file: URI
             // makes setPrimaryClip throw, and a content: URI could hand the pasting app a grant.
             val web = if (item.kind == Kind.LINK) webUriOf(text) else null
@@ -173,8 +188,10 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
                 ClipData.newPlainText(CLIP_LABEL, text)
             }
             context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
-        } catch (e: Exception) {
-            Log.w(TAG, "the clipboard refused the item", e)
+            true
+        } catch (e: Exception) { // only the type: the message may quote the text
+            Log.w(TAG, "the clipboard refused the item: ${e.javaClass.simpleName}")
+            false
         }
     }
 
@@ -252,6 +269,23 @@ class MediaStoreInbox(context: Context, private val shelf: ShelfRepository, priv
         const val STALE_PENDING_MS = 60 * 60 * 1000L
     }
 }
+
+/** One received item, after its Shelf row is stored; [copied]: a text or link was put on the clipboard. */
+data class Arrival(val item: ShelfItem, val copied: Boolean)
+
+/** Free space a received file must leave in shared storage. */
+internal const val RECEIVE_RESERVE_BYTES = 200L shl 20
+
+/** Whether a file of [size] bytes fits in [freeBytes] with [RECEIVE_RESERVE_BYTES] still free after it. */
+internal fun roomFor(size: Long, freeBytes: Long): Boolean = size <= freeBytes - RECEIVE_RESERVE_BYTES
+
+/** Free bytes on the volume of shared storage (this app's own folder there needs no permission). */
+private fun sharedStorageFreeBytes(context: Context): Long =
+    try {
+        (context.getExternalFilesDir(null) ?: Environment.getDataDirectory()).usableSpace
+    } catch (e: RuntimeException) { // cannot tell: let MediaStore decide
+        Long.MAX_VALUE
+    }
 
 /** Counts the bytes written through it; writes arrays in one call, not byte by byte. */
 private class CountingOutputStream(out: OutputStream) : FilterOutputStream(out) {

@@ -410,21 +410,38 @@ class PairPromptOverlayTest {
     }
 
     @Test
-    fun aTouchThroughAnotherWindowIsNotAnAnswer() {
+    fun aTouchThroughAWindowLyingOverTheCardIsNotAnAnswerAndTheCardSaysWhy() {
         unlockWithOverlays()
         val pending = askWithCard(prompter(Known()))
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ANSWER_ARM_MS))
         val once = card()!!.button("Just this once")!!
-        for (flag in listOf(MotionEvent.FLAG_WINDOW_IS_OBSCURED, MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED)) {
-            once.dispatchTouchEvent(touch(MotionEvent.ACTION_DOWN, flag))
-            once.dispatchTouchEvent(touch(MotionEvent.ACTION_UP, flag))
-        }
+        val hint = card()!!.textView(OBSCURED_HINT)!!
+        assertEquals(View.GONE, hint.visibility)
+        once.dispatchTouchEvent(touch(MotionEvent.ACTION_DOWN, MotionEvent.FLAG_WINDOW_IS_OBSCURED))
+        once.dispatchTouchEvent(touch(MotionEvent.ACTION_UP, MotionEvent.FLAG_WINDOW_IS_OBSCURED))
         shadowOf(Looper.getMainLooper()).idle()
         assertFalse(pending.isCompleted)
-        once.dispatchTouchEvent(touch(MotionEvent.ACTION_DOWN, 0))
-        once.dispatchTouchEvent(touch(MotionEvent.ACTION_UP, 0))
+        assertEquals(View.VISIBLE, hint.visibility)
+        assertEquals("Another app is covering this — close it or swipe this away", hint.text.toString())
+        pending.cancel()
+    }
+
+    @Test
+    fun aTapWhileAnotherAppsWindowOverlapsTheCardSomewhereIsStillAnAnswer() {
+        unlockWithOverlays()
+        val pending = askWithCard(prompter(Known()))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ANSWER_ARM_MS))
+        val once = card()!!.button("Just this once")!!
+        once.dispatchTouchEvent(touch(MotionEvent.ACTION_DOWN, MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED))
+        once.dispatchTouchEvent(touch(MotionEvent.ACTION_UP, MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED))
         idleUntil { pending.isCompleted }
         assertEquals(PairDecision.ONCE, pending.getCompleted())
+    }
+
+    private fun View.textView(text: String): android.widget.TextView? = when {
+        this is android.widget.TextView && this !is Button && this.text.toString() == text -> this
+        this is ViewGroup -> (0 until childCount).firstNotNullOfOrNull { getChildAt(it).textView(text) }
+        else -> null
     }
 
     private fun touch(action: Int, flags: Int): MotionEvent {

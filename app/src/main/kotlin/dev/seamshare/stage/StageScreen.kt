@@ -42,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -85,6 +86,7 @@ import dev.seamshare.net.NearbyDevice
 import dev.seamshare.ui.CosmosBackground
 import dev.seamshare.ui.Holo
 import dev.seamshare.ui.HoloCard
+import dev.seamshare.ui.LocalMotionPaused
 import dev.seamshare.ui.PortalRing
 import dev.seamshare.ui.displayName
 import dev.seamshare.ui.rememberGrowIn
@@ -143,6 +145,8 @@ fun StageScreen(
     val toolProgress by vm.toolProgress.collectAsState()
     val toolMessage by vm.toolMessage.collectAsState()
     val toolRunning = toolProgress != null
+    val toolActive by vm.toolActive.collectAsState()
+    val toolStopping by vm.toolStopping.collectAsState()
     val canSave by vm.canSave.collectAsState()
     var toolsOpen by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(tools) { if (tools.isEmpty()) toolsOpen = false }
@@ -175,88 +179,96 @@ fun StageScreen(
     }
     LaunchedEffect(phase) {
         val done = phase as? SendPhase.Done ?: return@LaunchedEffect
-        if (done.anyFailed) delay(FAILURE_FLASH_MS)
+        // A trusted phone that refused the send as not paired: its notice is read before the Stage closes.
+        if (done.rejected) delay(NOTICE_MS) else if (done.anyFailed) delay(FAILURE_FLASH_MS)
         onClose()
     }
 
     val spots = remember { mutableStateMapOf<String, Spot>() }
     val scrimTaps = remember { MutableInteractionSource() }
     val fadeIn = rememberGrowIn(Holo.STAGE_FADE_MS)
-    Box(
-        Modifier
-            .fillMaxSize()
-            .graphicsLayer { alpha = fadeIn.value }
-            .background(Holo.Glass) // edge to edge: under the system bars too
-            // While a tool runs a stray tap must not throw its work away (Back stops the tool).
-            .clickable(scrimTaps, indication = null, enabled = !sending && !toolRunning, onClick = onClose),
-    ) {
-        CosmosBackground(count = Holo.STAGE_PARTICLES, maxAlpha = 0.25f) // a few faint particles behind the glass
-        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
-            if (toolsOpen && !branchOpen) {
-                BackHandler { toolsOpen = false }
-                ToolsBranch(tools, onPick = { toolsOpen = false; vm.applyTool(it) }, onClose = { toolsOpen = false })
-            } else if (branchOpen) {
-                // While an attempt waits the branch view stays; Back then leaves the Stage.
-                BackHandler(enabled = !waiting) { vm.showBranch(false) }
-                BranchView(strangers, pairing, phase, onTapEnd = { confirmId = it.id }, onClose = { vm.showBranch(false) }, preparing = preparing)
-            } else {
-                val canSend = card is Card.Ready && !sending && !toolRunning
-                PortalRow(
-                    portals, failedOn, spots, canSend = canSend,
-                    onTapPortal = { id -> if (canSend) tapped = id }, // no card: nothing
-                    onNewDevice = { if (!sending && !toolRunning) vm.showBranch(true) },
-                    newDeviceEnabled = !toolRunning,
-                    tools = { ToolsNode(enabled = tools.isNotEmpty(), progress = toolProgress) { toolsOpen = true } },
-                )
-            }
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                val ready = card as? Card.Ready
-                if (ready == null) {
-                    val hint = when {
-                        preparing -> "Preparing…"
-                        card is Card.Unreadable -> (card as Card.Unreadable).message
-                        else -> "Copy something or add files"
-                    }
-                    if (!sending) Text(hint, color = Holo.Cyan, textAlign = TextAlign.Center, modifier = Modifier.swallowTaps())
+    // Decorative motion (particle drift, ring turns) holds still while a send or a tool works.
+    CompositionLocalProvider(LocalMotionPaused provides (sending || toolRunning)) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = fadeIn.value }
+                .background(Holo.Glass) // edge to edge: under the system bars too
+                // While a tool runs a stray tap must not throw its work away (Back stops the tool).
+                .clickable(scrimTaps, indication = null, enabled = !sending && !toolRunning, onClick = onClose),
+        ) {
+            CosmosBackground(count = Holo.STAGE_PARTICLES, maxAlpha = 0.25f) // a few faint particles behind the glass
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
+                if (toolsOpen && !branchOpen) {
+                    BackHandler { toolsOpen = false }
+                    ToolsBranch(tools, onPick = { toolsOpen = false; vm.applyTool(it) }, onClose = { toolsOpen = false })
+                } else if (branchOpen) {
+                    // While an attempt waits the branch view stays; Back then leaves the Stage.
+                    BackHandler(enabled = !waiting) { vm.showBranch(false) }
+                    BranchView(strangers, pairing, phase, onTapEnd = { confirmId = it.id }, onClose = { vm.showBranch(false) }, preparing = preparing)
                 } else {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        // In the branch view no portal is on screen, so nothing can be flung into one.
-                        FlingCard(
-                            ready, sending, if (branchOpen || toolsOpen || toolRunning) emptyList() else portals, spots,
-                            tapped = tapped, onTapHandled = { tapped = null }, onFling = vm::sendTo,
-                        )
-                        ready.note?.takeIf { !sending }?.let {
-                            Text(
-                                it, color = Holo.Caption, fontFamily = Holo.Mono, textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(top = 8.dp).swallowTaps(),
+                    val canSend = card is Card.Ready && !sending && !toolRunning
+                    PortalRow(
+                        portals, failedOn, spots, canSend = canSend,
+                        onTapPortal = { id -> if (canSend) tapped = id }, // no card: nothing
+                        onNewDevice = { if (!sending && !toolRunning) vm.showBranch(true) },
+                        newDeviceEnabled = !toolRunning,
+                        tools = { ToolsNode(enabled = tools.isNotEmpty(), progress = toolProgress) { toolsOpen = true } },
+                    )
+                }
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    val ready = card as? Card.Ready
+                    if (ready == null) {
+                        val hint = when {
+                            preparing -> "Preparing…"
+                            card is Card.Unreadable -> (card as Card.Unreadable).message
+                            else -> "Copy something or add files"
+                        }
+                        if (!sending) Text(hint, color = Holo.Cyan, textAlign = TextAlign.Center, modifier = Modifier.swallowTaps())
+                    } else {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            // In the branch view no portal is on screen, so nothing can be flung into one.
+                            FlingCard(
+                                ready, sending, if (branchOpen || toolsOpen || toolRunning) emptyList() else portals, spots,
+                                tapped = tapped, onTapHandled = { tapped = null }, onFling = vm::sendTo,
                             )
+                            ready.note?.takeIf { !sending }?.let {
+                                Text(
+                                    it, color = Holo.Caption, fontFamily = Holo.Mono, textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(top = 8.dp).swallowTaps(),
+                                )
+                            }
                         }
                     }
                 }
-            }
-            // A pairing outcome is said in the branch view itself; `Busy` is said everywhere.
-            shownNotice?.takeIf { !branchOpen || it == BUSY }?.let {
-                Text(
-                    it, color = Holo.Cyan, textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
-                )
-            }
-            if (!sending) toolMessage?.let { Text(it, color = Holo.Cyan, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
-            Row(Modifier.fillMaxWidth().swallowTaps(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                val filesOn = !sending && !waiting && !toolRunning
-                TextButton(onClick = onAddFiles, enabled = filesOn) {
-                    Text("+ Files", color = if (filesOn) Holo.Cyan else Holo.Dim)
+                // A pairing outcome is said in the branch view itself; `Busy` is said everywhere.
+                shownNotice?.takeIf { !branchOpen || it == BUSY }?.let {
+                    Text(
+                        it, color = Holo.Cyan, textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+                    )
                 }
-                // Only for a card a tool made; each item once (the save says what is left to save).
-                if ((card as? Card.Ready)?.result != null) {
-                    val saveOn = !sending && !waiting && !toolRunning && canSave
-                    TextButton(onClick = { vm.saveCard() }, enabled = saveOn) {
-                        Text("Save", color = if (saveOn) Holo.Cyan else Holo.Dim)
+                if (toolStopping) {
+                    Text(STOPPING, color = Holo.Cyan, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                } else if (!sending) {
+                    toolMessage?.let { Text(it, color = Holo.Cyan, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
+                }
+                Row(Modifier.fillMaxWidth().swallowTaps(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    val filesOn = !sending && !waiting && !toolRunning
+                    TextButton(onClick = onAddFiles, enabled = filesOn) {
+                        Text("+ Files", color = if (filesOn) Holo.Cyan else Holo.Dim)
                     }
-                }
-                val shelfOn = !sending && !toolRunning && !waiting
-                TextButton(onClick = { onShowShelf(true) }, enabled = shelfOn) {
-                    Text("Shelf", color = if (shelfOn) Holo.Cyan else Holo.Dim)
+                    // Only for a card a tool made; each item once (the save says what is left to save).
+                    if ((card as? Card.Ready)?.result != null) {
+                        val saveOn = !sending && !waiting && !toolRunning && canSave
+                        TextButton(onClick = { vm.saveCard() }, enabled = saveOn) {
+                            Text("Save", color = if (saveOn) Holo.Cyan else Holo.Dim)
+                        }
+                    }
+                    val shelfOn = !sending && !toolRunning && !waiting
+                    TextButton(onClick = { onShowShelf(true) }, enabled = shelfOn) {
+                        Text("Shelf", color = if (shelfOn) Holo.Cyan else Holo.Dim)
+                    }
                 }
             }
         }
@@ -299,9 +311,17 @@ fun StageScreen(
 
     // Back while a tool runs stops the tool and stays on the Stage with the card as it was (Home
     // still leaves, which stops it too). Ahead of the activity's own Back (which finishes); the
-    // tools and branch views, which have their own, are closed while a tool runs.
-    BackHandler(enabled = toolRunning) { vm.cancelTool() }
+    // tools and branch views, which have their own, are closed while a tool runs. Enabled by the
+    // tool's job itself, and only until it was asked to stop: a second Back while it winds down
+    // (`Stopping…`) leaves the Stage instead of being swallowed.
+    BackHandler(enabled = backStopsTool(toolActive, toolStopping)) { vm.cancelTool() }
 }
+
+/** Said while a tool winds down after Back. */
+internal const val STOPPING = "Stopping…"
+
+/** Whether Back stops the tool: while its job is [active], until it was asked to stop ([stopping]). */
+internal fun backStopsTool(active: Boolean, stopping: Boolean): Boolean = active && !stopping
 
 /** The screen stays on while a send or a tool runs: a timeout would stop the Stage, and the tool with it. */
 internal fun keepsScreenOn(sending: Boolean, toolRunning: Boolean): Boolean = sending || toolRunning
@@ -337,8 +357,10 @@ private fun PortalRow(
             portals.isEmpty() -> Box(Modifier.weight(1f).heightIn(min = 64.dp), contentAlignment = Alignment.Center) {
                 Text("No trusted phones nearby", color = Holo.Cyan, textAlign = TextAlign.Center)
             }
-            portals.size > MAX_FIXED_PORTALS -> Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), content = items)
-            else -> Row(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceEvenly, content = items)
+            // The rings' glow reaches Holo.GLOW outside them: room for it inside the scrolling
+            // row, which clips its content (and the same height for the fixed row, so nothing jumps).
+            portals.size > MAX_FIXED_PORTALS -> Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(Holo.GLOW), content = items)
+            else -> Row(Modifier.weight(1f).padding(vertical = Holo.GLOW), horizontalArrangement = Arrangement.SpaceEvenly, content = items)
         }
         tools()
         NewDeviceNode(lit = false, enabled = newDeviceEnabled, onClick = onNewDevice)

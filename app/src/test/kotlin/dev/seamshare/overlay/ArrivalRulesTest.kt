@@ -42,6 +42,15 @@ class ArrivalRulesTest {
     // ---- the card per kind ---------------------------------------------------------------------
 
     @Test
+    fun aTextOrLinkTheClipboardDidNotTakeSaysItIsInTheShelf() {
+        assertEquals("Saved to Shelf — too large to copy", arrivalCard(item(Kind.TEXT, "big"), copied = false).caption)
+        assertEquals("Saved to Shelf — too large to copy", arrivalCard(item(Kind.LINK, "https://a.example/"), copied = false).caption)
+        assertEquals("Copied", arrivalCaption(true))
+        assertEquals("Saved to Shelf — too large to copy", arrivalCaption(false))
+        assertNull(arrivalCard(item(Kind.FILE, name = "a.pdf", size = 3), copied = false).caption)
+    }
+
+    @Test
     fun textShowsItsFirstFourLinesAndCopied() {
         val card = arrivalCard(item(Kind.TEXT, "one\ntwo\r\nthree\nfour\nfive"))
         assertEquals("From Pixel", card.header)

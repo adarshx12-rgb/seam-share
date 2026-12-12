@@ -202,9 +202,13 @@ internal fun checkedPairResult(result: PairResult, tappedId: String): PairResult
  * What the branch view says after an attempt with the phone called [name]; null when it says
  * nothing (an allowed attempt that sends a card, or that made a new portal).
  */
+/** Said when the other phone answered `busy` (429): asked too recently, or asking about another phone. */
+internal const val TRY_AGAIN_LATER = "Try again in a minute"
+
 internal fun pairMessage(result: PairResult, name: String, cardReady: Boolean): String? = when (result) {
     is PairResult.Allowed -> "Allowed once".takeIf { !result.always && !cardReady }
     PairResult.Blocked, PairResult.Refused -> "${displayName(name)} declined"
     PairResult.NoAnswer -> "No answer"
+    PairResult.Busy -> TRY_AGAIN_LATER
     PairResult.Unreachable -> "Couldn't reach ${displayName(name)}"
 }

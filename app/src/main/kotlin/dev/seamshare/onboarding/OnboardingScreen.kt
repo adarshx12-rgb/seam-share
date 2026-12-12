@@ -1,6 +1,7 @@
 package dev.seamshare.onboarding
 
 import android.Manifest
+import android.app.Activity
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Context
@@ -10,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.PaddingValues
@@ -46,6 +48,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -61,12 +64,16 @@ import androidx.compose.ui.unit.dp
 import dev.seamshare.core.Peer
 import dev.seamshare.core.PeerStatus
 import dev.seamshare.data.MAX_DEVICE_NAME
+import dev.seamshare.net.NearbyDevice
 import dev.seamshare.service.AppGraph
 import dev.seamshare.service.SeamService
 import dev.seamshare.ui.Holo
 import dev.seamshare.ui.displayName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private const val TAG = "SeamShare"
 
 /** First API level that has the local network runtime permission (Android 17). */
 private const val API_LOCAL_NETWORK = 37
@@ -84,7 +91,8 @@ private fun readGrants(context: Context) = Grants(
 
 /**
  * Names the device, asks for the permissions SeamShare needs, holds the master switch and the
- * "Visible to new devices" switch, and manages trusted and blocked devices. [refreshKey] changes
+ * "Visible to new devices" switch, manages trusted and blocked devices, and lists the phones
+ * discovery sees (`Nearby`, read-only). [refreshKey] changes
  * whenever the screen resumes, so permission ticks follow changes made in system settings.
  */
 @Composable
@@ -104,6 +112,25 @@ fun OnboardingScreen(graph: AppGraph, refreshKey: Int) {
     val askLocalNetwork = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         localNetworkAsked = true
         asked++
+    }
+    // Set once Android no longer shows its question (refused twice, or "don't ask again"): settings instead.
+    var notificationsAsked by rememberSaveable { mutableStateOf(false) }
+    val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val askAgain = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            (context as? Activity)?.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS) == true
+        if (!granted && !askAgain) notificationsAsked = true
+        asked++
+    }
+
+    // Phones discovery sees now (read-only). Discovery reads this phone's id on first use: off the main thread.
+    val nearby by produceState(emptyList<NearbyDevice>(), graph) {
+        val discovery = try {
+            withContext(Dispatchers.IO) { graph.discovery }
+        } catch (e: Exception) { // the id cannot be read: the list stays empty
+            Log.w(TAG, "cannot follow nearby phones: ${e.javaClass.simpleName}")
+            return@produceState
+        }
+        discovery.devices.collect { value = it }
     }
     val canTurnOn = grants.overlay && grants.localNetwork
 
@@ -144,9 +171,17 @@ fun OnboardingScreen(graph: AppGraph, refreshKey: Int) {
             }
             item {
                 PermissionRow("Notifications", grants.notifications) {
-                    context.open(
-                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
-                    )
+                    // Android 13+: asked at runtime while the system still asks; once refused for
+                    // good (or turned off in settings), the app's notification settings are the way.
+                    val mayAsk = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !grants.notifications && !notificationsAsked &&
+                        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    if (mayAsk) {
+                        askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        context.open(
+                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
+                        )
+                    }
                 }
             }
             item {
@@ -206,6 +241,12 @@ fun OnboardingScreen(graph: AppGraph, refreshKey: Int) {
             items(blocked, key = { "b" + it.id }) { peer ->
                 PeerRow(peer, "Unblock") { scope.launch(Dispatchers.IO) { graph.trust.forget(peer.id) } }
             }
+
+            // What discovery sees now, read-only: helps tell "not found" from "not trusted".
+            val rows = nearbyRows(nearby, peers)
+            item { Section("Nearby") }
+            if (rows.isEmpty()) item { Empty(NO_PHONES_YET) }
+            items(rows, key = { "n" + it.id }) { row -> NearbyRowView(row) }
         }
     }
 }
@@ -265,6 +306,14 @@ private fun SwitchRow(title: String, checked: Boolean, enabled: Boolean, onChang
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f))
         Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
+    }
+}
+
+@Composable
+private fun NearbyRowView(row: NearbyRow) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(row.name, Modifier.weight(1f))
+        Text(row.status, style = MaterialTheme.typography.bodySmall, color = Holo.Caption, fontFamily = Holo.Mono)
     }
 }
 

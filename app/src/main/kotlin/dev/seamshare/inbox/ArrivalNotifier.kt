@@ -20,6 +20,8 @@ import dev.seamshare.core.Kind
 import dev.seamshare.data.Direction
 import dev.seamshare.data.ShelfItem
 import dev.seamshare.data.ShelfState
+import dev.seamshare.overlay.NOT_COPIED
+import dev.seamshare.overlay.arrivalCaption
 import dev.seamshare.stage.StageActivity
 import dev.seamshare.ui.displayName
 import dev.seamshare.ui.displayText
@@ -36,17 +38,20 @@ class ArrivalNotifier(context: Context) {
     /** True when the screen is off or the keyguard is up: then nobody sees an on-screen hint. */
     fun phoneIsAway(): Boolean = phoneIsAway(context)
 
-    /** Posts a notification for [item]; does nothing without the notification permission. Never throws. */
-    fun show(item: ShelfItem) {
+    /**
+     * Posts a notification for [item]; does nothing without the notification permission. Never
+     * throws. A text or link the clipboard did not take ([copied] false) says [NOT_COPIED].
+     */
+    fun show(item: ShelfItem, copied: Boolean = true) {
         if (!canNotify()) return
         try {
-            post(item)
+            post(item, copied)
         } catch (e: RuntimeException) { // e.g. SecurityException: the permission was revoked a moment ago
             Log.w(TAG, "cannot notify", e)
         }
     }
 
-    private fun post(item: ShelfItem) {
+    private fun post(item: ShelfItem, copied: Boolean) {
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "Received items", NotificationManager.IMPORTANCE_DEFAULT),
         )
@@ -68,6 +73,7 @@ class ArrivalNotifier(context: Context) {
             .setSmallIcon(R.drawable.ic_stat_seam)
             .setContentTitle(title)
             .setContentText(summary(item))
+            .apply { if (!copied && (item.kind == Kind.TEXT || item.kind == Kind.LINK)) setSubText(arrivalCaption(false)) }
             .setContentIntent(pending)
             .setAutoCancel(true)
             .setWhen(item.atMs)

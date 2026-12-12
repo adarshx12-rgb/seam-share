@@ -6,9 +6,14 @@ import android.net.Network
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import android.os.PowerManager
 import android.util.Log
 import dev.seamshare.core.Endpoint
+import dev.seamshare.core.PROTOCOL_VERSION
 import dev.seamshare.core.PeerInfo
+import dev.seamshare.core.SERVICE_TYPE
+import dev.seamshare.core.TxtKeys
+import dev.seamshare.core.isValidPeerField
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,14 +31,21 @@ data class NearbyDevice(val id: String, val name: String, val endpoint: Endpoint
 /**
  * Advertises this phone and browses for others over mDNS (`_seamshare._tcp`, Android NSD).
  * A phone that drops off the Wi-Fi cannot say goodbye and mDNS records live for minutes, so each
- * found device is also probed (a TCP connect to its server over the Wi-Fi network) every
- * [PROBE_PERIOD_MS]; after [MAX_MISSES] failures in a row it is left out of [devices] until it
- * answers again. Thread-safe; NSD callbacks may arrive on any thread.
+ * found device is also probed (a TCP connect to its server over the Wi-Fi network) every 10 s
+ * while the screen is on and every 60 s while it is off ([probeDue]); after [MAX_MISSES] failures
+ * in a row it is left out of [devices] until it answers again. At most [MAX_TRACKED_SERVICES]
+ * services are tracked at once ([admitService]; [trustedIds] are kept over others). Only
+ * addresses on the Wi-Fi network itself are used ([pickAddress]). Thread-safe; NSD callbacks may
+ * arrive on any thread.
  */
 class Discovery(context: Context, private val selfId: String) {
     private val app = context.applicationContext
     private val nsd = app.getSystemService(NsdManager::class.java)
     private val connectivity = app.getSystemService(ConnectivityManager::class.java)
+    private val power = app.getSystemService(PowerManager::class.java)
+
+    /** Ids of trusted devices, kept current by the service: they are tracked first when the list is full. */
+    @Volatile var trustedIds: Set<String> = emptySet()
 
     private val _devices = MutableStateFlow<List<NearbyDevice>>(emptyList())
 
@@ -85,7 +97,7 @@ class Discovery(context: Context, private val selfId: String) {
         this.port = port
         setAttribute(TXT_ID, selfId)
         setAttribute(TXT_NAME, txtName(self.name))
-        setAttribute(TXT_VERSION, PROTOCOL_VERSION)
+        setAttribute(TXT_VERSION, PROTOCOL_VERSION_TXT)
         setAttribute(TXT_VISIBLE, if (visible) "1" else "0")
     }
 
@@ -123,6 +135,12 @@ class Discovery(context: Context, private val selfId: String) {
 
         /** API 29–33: NSD resolves one service at a time there. */
         private val resolves = ResolveQueue<NsdServiceInfo>()
+
+        /** Services tracked (found, resolving or resolved), oldest first; at most [MAX_TRACKED_SERVICES]. */
+        private val tracked = LinkedHashSet<String>(carried.resolved.keys)
+
+        /** Probe ticks since the last probe; touched only on [prober]. */
+        private var ticksSinceProbe = 0
 
         private val prober = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "SeamDiscoveryProbe").apply { isDaemon = true }
@@ -174,7 +192,7 @@ class Discovery(context: Context, private val selfId: String) {
             } catch (e: RuntimeException) {
                 Log.w(TAG, "NSD refused to browse", e)
             }
-            prober.scheduleWithFixedDelay(::probeAll, PROBE_PERIOD_MS, PROBE_PERIOD_MS, TimeUnit.MILLISECONDS)
+            prober.scheduleWithFixedDelay(::probeTick, PROBE_TICK_MS, PROBE_TICK_MS, TimeUnit.MILLISECONDS)
             publish()
         }
 
@@ -192,12 +210,22 @@ class Discovery(context: Context, private val selfId: String) {
             resolved.clear()
             misses.clear()
             unconfirmed.clear()
+            tracked.clear()
         }
 
         private fun found(info: NsdServiceInfo) {
             synchronized(this@Discovery) {
                 val name = info.serviceName ?: return
                 if (!active || name == ownName || name == advert.serviceName) return // never watch ourselves
+                if (name !in tracked) {
+                    val ids = trustedIds
+                    when (val admission = admitService(name, tracked.toList(), { it in ids })) {
+                        Admission.Reject -> return // the list is full: the newest is dropped
+                        is Admission.Evict -> drop(admission.victim)
+                        Admission.Admit -> {}
+                    }
+                    tracked += name
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     present[name] = info
                     watch(info)
@@ -212,13 +240,19 @@ class Discovery(context: Context, private val selfId: String) {
         private fun lost(name: String) {
             synchronized(this@Discovery) {
                 if (!active) return
-                present.remove(name)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    infoCallbacks.remove(name)?.let { cb -> quietly { nsd.unregisterServiceInfoCallback(cb) } }
-                }
-                resolves.lost(name) // a resolve already under way for it is discarded
-                forget(name)
+                drop(name)
             }
+        }
+
+        /** Stops tracking [name] altogether. Called with the lock held. */
+        private fun drop(name: String) {
+            tracked.remove(name)
+            present.remove(name)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                infoCallbacks.remove(name)?.let { cb -> quietly { nsd.unregisterServiceInfoCallback(cb) } }
+            }
+            resolves.lost(name) // a resolve already under way for it is discarded
+            forget(name)
         }
 
         /** Called with the lock held. */
@@ -266,7 +300,7 @@ class Discovery(context: Context, private val selfId: String) {
                     quietly { nsd.unregisterServiceInfoCallback(cb) }
                 }
                 forget(name)
-                present[name]?.let(::watch)
+                present[name]?.let(::watch) ?: tracked.remove(name)
             }
         }
 
@@ -346,6 +380,19 @@ class Discovery(context: Context, private val selfId: String) {
             }
         }
 
+        /** Runs on [prober] every [PROBE_TICK_MS]: probes when due ([probeDue]). Never throws. */
+        private fun probeTick() {
+            ticksSinceProbe++
+            val screenOn = try {
+                power.isInteractive
+            } catch (_: RuntimeException) {
+                true
+            }
+            if (!probeDue(ticksSinceProbe, screenOn)) return
+            ticksSinceProbe = 0
+            probeAll()
+        }
+
         /** Runs on [prober]: connects to every resolved device and hides those that stop answering. */
         private fun probeAll() {
             val targets = synchronized(this@Discovery) {
@@ -360,6 +407,7 @@ class Discovery(context: Context, private val selfId: String) {
                         val after = if (ok) 0 else before + 1
                         if (after >= MAX_MISSES && name in unconfirmed) {
                             forget(name) // carried over and gone: nothing will report it again
+                            if (name !in present) tracked.remove(name)
                         } else {
                             misses[name] = after
                             if ((before >= MAX_MISSES) != (after >= MAX_MISSES)) publish()
@@ -402,8 +450,7 @@ class Discovery(context: Context, private val selfId: String) {
     private companion object {
         const val TAG = "SeamDiscovery"
 
-        /** With these, a device that went away is hidden within about 26 s. */
-        const val PROBE_PERIOD_MS = 10_000L
+        /** With these, a device that went away is hidden within about 26 s while the screen is on. */
         const val PROBE_TIMEOUT_MS = 3_000
         const val MAX_MISSES = 2
 
@@ -412,21 +459,17 @@ class Discovery(context: Context, private val selfId: String) {
     }
 }
 
-private const val SERVICE_TYPE = "_seamshare._tcp"
-private const val PROTOCOL_VERSION = "1"
-private const val TXT_ID = "id"
-private const val TXT_NAME = "name"
-private const val TXT_VERSION = "v"
-private const val TXT_VISIBLE = "vis"
+private val PROTOCOL_VERSION_TXT = PROTOCOL_VERSION.toString()
+private const val TXT_ID = TxtKeys.ID
+private const val TXT_NAME = TxtKeys.NAME
+private const val TXT_VERSION = TxtKeys.VERSION
+private const val TXT_VISIBLE = TxtKeys.VISIBLE
 
 /** DNS labels are at most 63 bytes; the instance name is the (ASCII) device id. */
 private const val MAX_INSTANCE_NAME = 63
 
 /** A DNS-SD TXT entry `key=value` is at most 255 bytes. */
 private const val MAX_TXT_ENTRY = 255
-
-/** Longest id or name accepted from another phone, in chars (the wire limit). */
-private const val MAX_PEER_FIELD = 64
 
 /** An IPv4 network: [address] with a [prefixLength]-bit mask. */
 internal data class Ipv4Prefix(val address: Inet4Address, val prefixLength: Int) {
@@ -452,8 +495,8 @@ internal fun txtName(name: String): String {
 /**
  * The device a resolved service describes, or null if it must be ignored: protocol version not
  * [PROTOCOL_VERSION], id missing, malformed or [selfId], name missing or malformed (a SeamShare
- * phone never advertises one), bad port, or no IPv4 address (the server listens on the Wi-Fi IPv4
- * address only).
+ * phone never advertises one), bad port, or no IPv4 address on the Wi-Fi network (the server
+ * listens on the Wi-Fi IPv4 address only, and an address elsewhere is not a phone on this Wi-Fi).
  */
 internal fun nearbyDeviceOf(
     attributes: Map<String, ByteArray?>,
@@ -463,20 +506,61 @@ internal fun nearbyDeviceOf(
     wifiPrefixes: List<Ipv4Prefix>,
 ): NearbyDevice? {
     fun text(key: String) = attributes[key]?.toString(Charsets.UTF_8)
-    if (text(TXT_VERSION) != PROTOCOL_VERSION) return null
-    val id = text(TXT_ID)?.takeIf(::isPeerField) ?: return null
+    if (text(TXT_VERSION) != PROTOCOL_VERSION_TXT) return null
+    val id = text(TXT_ID)?.takeIf(::isValidPeerField) ?: return null
     if (id == selfId) return null
-    val name = text(TXT_NAME)?.takeIf(::isPeerField) ?: return null
+    val name = text(TXT_NAME)?.takeIf(::isValidPeerField) ?: return null
     if (port !in 1..65535) return null
     val host = pickAddress(addresses, wifiPrefixes) ?: return null
     return NearbyDevice(id, name, Endpoint(host.hostAddress!!, port), visible = text(TXT_VISIBLE) == "1")
 }
 
-/** An IPv4 address on the Wi-Fi network if there is one, else any IPv4 address, else null. */
-internal fun pickAddress(addresses: List<InetAddress>, wifiPrefixes: List<Ipv4Prefix>): Inet4Address? {
-    val v4 = addresses.filterIsInstance<Inet4Address>()
-    return v4.firstOrNull { a -> wifiPrefixes.any { a in it } } ?: v4.firstOrNull()
+/**
+ * The first IPv4 address inside one of the Wi-Fi network's own prefixes ([wifiPrefixes], from its
+ * link addresses), else null: an advertised address anywhere else (another network, the internet,
+ * this phone's mobile data) is never connected to.
+ */
+internal fun pickAddress(addresses: List<InetAddress>, wifiPrefixes: List<Ipv4Prefix>): Inet4Address? =
+    addresses.filterIsInstance<Inet4Address>().firstOrNull { a -> wifiPrefixes.any { a in it } }
+
+/** What [admitService] decides for a service the browse reports. */
+internal sealed interface Admission {
+    /** Track it. */
+    object Admit : Admission
+
+    /** Ignore it: the list is full. */
+    object Reject : Admission
+
+    /** Track it in place of [victim], which is dropped. */
+    data class Evict(val victim: String) : Admission
 }
+
+/** Most services one discovery session tracks (found, resolving or resolved). */
+internal const val MAX_TRACKED_SERVICES = 32
+
+/**
+ * Whether a newly reported service [name] is tracked, given those already [tracked] (oldest
+ * first) and which names belong to trusted devices ([trusted]; a service's name is its device's
+ * id). Below [cap] every service is; at the cap the newest is dropped: the newcomer, unless it is
+ * trusted and some tracked service is not, in which case the newest untrusted one makes room.
+ */
+internal fun admitService(name: String, tracked: List<String>, trusted: (String) -> Boolean, cap: Int = MAX_TRACKED_SERVICES): Admission {
+    if (name in tracked || tracked.size < cap) return Admission.Admit
+    if (!trusted(name)) return Admission.Reject
+    val victim = tracked.lastOrNull { !trusted(it) } ?: return Admission.Reject
+    return Admission.Evict(victim)
+}
+
+/** Probe ticks come every [PROBE_TICK_MS]; with the screen off only every [SCREEN_OFF_PROBE_TICKS]th probes. */
+internal const val PROBE_TICK_MS = 10_000L
+internal const val SCREEN_OFF_PROBE_TICKS = 6
+
+/**
+ * Whether this tick probes the devices: every tick (10 s) while the screen is on, every sixth
+ * (60 s) while it is off; [ticksSinceProbe] counts the ticks since the last probe, this one included.
+ */
+internal fun probeDue(ticksSinceProbe: Int, screenOn: Boolean): Boolean =
+    screenOn || ticksSinceProbe >= SCREEN_OFF_PROBE_TICKS
 
 /** One device per id: the one from the latest resolution. Sorted by name, then id. */
 internal fun latestPerId(entries: Collection<Pair<Long, NearbyDevice>>): List<NearbyDevice> =
@@ -484,6 +568,3 @@ internal fun latestPerId(entries: Collection<Pair<Long, NearbyDevice>>): List<Ne
         .map { (_, same) -> same.maxBy { it.first }.second }
         .sortedWith(compareBy({ it.name }, { it.id }))
 
-/** The wire rule for ids and names: 1..64 chars, not blank, no line breaks. */
-private fun isPeerField(s: String): Boolean =
-    s.isNotBlank() && s.length <= MAX_PEER_FIELD && '\n' !in s && '\r' !in s

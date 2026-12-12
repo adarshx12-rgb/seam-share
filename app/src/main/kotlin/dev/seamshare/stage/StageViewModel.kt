@@ -20,6 +20,7 @@ import dev.seamshare.data.ShelfState
 import dev.seamshare.net.NearbyDevice
 import dev.seamshare.ui.displayName
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
@@ -42,11 +43,14 @@ import kotlinx.coroutines.withContext
 /** A trusted, nearby phone on the Stage. [progress] is null when idle, 0f..1f while sending to it. */
 data class Portal(val device: NearbyDevice, val progress: Float?)
 
-/** Where a send is: none yet, under way to [deviceId], or finished. */
+/**
+ * Where a send is: none yet, under way to [deviceId], or finished ([Done.rejected]: the trusted
+ * phone refused it as not paired, see [noLongerTrusts]).
+ */
 sealed interface SendPhase {
     object Idle : SendPhase
     data class Sending(val deviceId: String, val progress: Float) : SendPhase
-    data class Done(val deviceId: String, val anyFailed: Boolean) : SendPhase
+    data class Done(val deviceId: String, val anyFailed: Boolean, val rejected: Boolean = false) : SendPhase
 }
 
 /** What became of a Shelf `Send again`: the sheet closes ([Resent]), or it says [message]. */
@@ -129,6 +133,12 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
 
     /** Stops the tool under way (Back while it runs): the Stage stays, with the card as it was. */
     fun cancelTool() = toolsCtl.cancel()
+
+    /** True from a tool's start until it has wholly ended (wind-down after [cancelTool] included). */
+    val toolActive: StateFlow<Boolean> get() = toolsCtl.active
+
+    /** True after [cancelTool] until the tool has wound down: the Stage says `Stopping…`. */
+    val toolStopping: StateFlow<Boolean> get() = toolsCtl.stopping
 
     /** `Save`: only for a tool-result card, each item once; returns whether a save started (see [ToolsController.save]). */
     fun saveCard(): Boolean = toolsCtl.save()
@@ -213,7 +223,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         val rowId = item.rowId
         val uri = item.uri
         resendJob?.cancel() // an earlier tap still being looked up stops here
-        resendJob = viewModelScope.launch {
+        resendJob = viewModelScope.launch(unexpected) {
             val text = if (textual) shelfText(rowId) else null
             if (tap != resendTap) return@launch // a later tap came: it wins
             if (textual && text == null) {
@@ -260,6 +270,19 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
 
     /** Now, by the app's clock: the Shelf's relative times. */
     fun nowMs(): Long = deps.nowMs()
+
+    /**
+     * A load or `Send again` that failed in a way nothing else handles (a RuntimeException or an
+     * Error from building a card): the Stage says [SOMETHING_WRONG] instead of crashing.
+     */
+    private val unexpected = CoroutineExceptionHandler { _, e ->
+        Log.w(TAG, "a card could not be made: ${e.javaClass.simpleName}")
+        onMain { pairingCtl.say(SOMETHING_WRONG) }
+    }
+
+    private fun onMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else main.post(block)
+    }
 
     /** Counts [load] calls: only the newest one's card is shown. */
     private var generation = 0
@@ -331,6 +354,8 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         if (!present) {
             toolsCtl.cancel() // a tool stops when the Stage is left; the card stays
             _shelfWanted.value = false // a Shelf asked for while busy is not opened on a later return
+            // A send that ended (its Stage left before it could close) leaves nothing to come back to.
+            if (_phase.value is SendPhase.Done) sendSettled()
         }
         if (present) pairingCtl.stageBack()
     }
@@ -371,7 +396,7 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         val gen = ++generation
         loadJob?.cancel()
         _preparing.value = true
-        loadJob = viewModelScope.launch {
+        loadJob = viewModelScope.launch(unexpected) {
             var built: Card? = null
             var taken = false
             // A cancelled load interrupts the thread, which stops a copy between chunks, and closes
@@ -405,6 +430,20 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
     }
 
     /**
+     * Builds a card from a share ([load]). A share that is refused outright ([REFUSED_SHARE])
+     * does not replace a card already on the Stage: that is kept and the refusal is said.
+     */
+    fun loadShare(build: () -> Card) = load(accept = ::acceptShare, build = build)
+
+    private fun acceptShare(card: Card): Boolean {
+        if (card == Card.Unreadable(REFUSED_SHARE) && _card.value is Card.Ready) {
+            pairingCtl.say(REFUSED_SHARE)
+            return false
+        }
+        return true
+    }
+
+    /**
      * Sends the card's items to [deviceId] one after another and adds one SENT Shelf row per item
      * (OK or FAILED). [phase] follows it: progress while sending, then [SendPhase.Done]. Does
      * nothing without a card or when a send already started.
@@ -430,17 +469,37 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
             // read grants still hold (they end with the Stage's task, e.g. after Back).
             val openable = ready.items.map(::prepare)
             val rows = Rows(deviceId, device?.name ?: "", ready.items)
-            var anyFailed = true
+            var outcome = Delivery(anyFailed = true, rejectedBy = null)
             try {
-                anyFailed = deliver(deviceId, device, secret, once, ready.items, openable, rows)
+                outcome = deliver(deviceId, device, secret, once, ready.items, openable, rows)
             } catch (e: Exception) { // CancellationException included: the rows are still written
                 Log.w(TAG, "the send failed: ${e.javaClass.simpleName}")
             } finally {
                 withContext(NonCancellable) { rows.failTheRest() }
                 deps.release(toolsCtl.releasable(ready.items)) // a save still copying a result keeps its files until done
-                main.post { _phase.value = SendPhase.Done(deviceId, anyFailed) }
+                val ended = outcome
+                main.post { sendEnded(SendPhase.Done(deviceId, ended.anyFailed, rejected = ended.rejectedBy != null), ended.rejectedBy) }
             }
         }
+    }
+
+    /**
+     * Main thread: the send ended as [done]; [rejectedBy] names a trusted phone that refused it as
+     * not paired, which is said (held for the Stage's return if it is away). With the Stage on
+     * screen [phase] becomes [done] (the Stage closes); with the Stage away it goes straight back
+     * to idle, as the Stage cannot close itself (the Shelf rows stay).
+     */
+    private fun sendEnded(done: SendPhase.Done, rejectedBy: String?) {
+        rejectedBy?.let { pairingCtl.sayOrHold(noLongerTrusts(it), stagePresent) }
+        if (stagePresent) _phase.value = done else sendSettled()
+    }
+
+    /** A finished send is forgotten: the Stage is idle with no card (the sent card's items were released). */
+    private fun sendSettled() {
+        _phase.value = SendPhase.Idle
+        target.value = null
+        _card.value = Card.None
+        toolsCtl.cardReplaced()
     }
 
     private fun prepare(item: OutItem): Boolean {
@@ -467,7 +526,10 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         }
     }
 
-    /** Runs on [StageDeps.scope]. True if any item failed. */
+    /** What became of a send: any item failed; [rejectedBy]: the trusted phone (its name) that refused it as not paired. */
+    private class Delivery(val anyFailed: Boolean, val rejectedBy: String?)
+
+    /** Runs on [StageDeps.scope]. */
     private suspend fun deliver(
         deviceId: String,
         pinned: NearbyDevice?,
@@ -476,12 +538,13 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         items: List<OutItem>,
         openable: List<Boolean>,
         rows: Rows,
-    ): Boolean {
+    ): Delivery {
         val device = pinned ?: deps.nearbyNow().firstOrNull { it.id == deviceId }
         val peer = if (given == null) deps.peer(deviceId) else null
         val secret = given ?: peer?.takeIf { it.status == PeerStatus.TRUSTED }?.secret
         rows.peerName = device?.name ?: peer?.name ?: ""
-        if (device == null || secret == null) return true // gone or no longer trusted: all FAILED
+        if (device == null || secret == null) return Delivery(anyFailed = true, rejectedBy = null) // gone or no longer trusted: all FAILED
+        var rejected = false
         val total = items.sumOf { it.meta.size }
         var done = 0L
         var shown = -1
@@ -502,9 +565,11 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
             done += item.meta.size
             val ok = result == SendResult.OK
             if (!ok) anyFailed = true
+            if (result == SendResult.REJECTED) rejected = true
             rows.next(ok)
         }
-        return anyFailed
+        // Refused with the secret both phones stored: the other phone forgot (or blocked) this one.
+        return Delivery(anyFailed, rejectedBy = rows.peerName.takeIf { rejected && given == null })
     }
 
     private suspend fun record(peerId: String, peerName: String, item: OutItem, ok: Boolean) {
@@ -542,6 +607,12 @@ class StageViewModel(private val deps: StageDeps) : ViewModel() {
         const val SHELF_KEEP_MS = 5_000L
     }
 }
+
+/** Said when building a card or running a tool failed in a way nothing else explains. */
+const val SOMETHING_WRONG = "Something went wrong"
+
+/** Said when a trusted phone refused a send as not paired (it forgot or blocked this one). */
+fun noLongerTrusts(name: String): String = "${displayName(name)} no longer trusts this phone — pair again"
 
 /** Said when a launch is turned down while a pairing attempt waits or a tool runs. */
 const val BUSY = "Busy — try again in a moment"

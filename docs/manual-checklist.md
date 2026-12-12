@@ -9,6 +9,7 @@ The automated tests cover the rules, but nobody has run the app on a real phone 
 1. **USB debugging.** On each phone, open Settings → About phone and tap *Build number* seven times. Then go to Settings → System → Developer options and turn on *USB debugging*. Plug the phone into the PC and accept the "Allow USB debugging?" question on the phone.
 2. **Find the phones.** In a terminal in the project folder, run `adb devices`. Each phone shows as a serial number followed by `device`.
 3. **Same Wi-Fi.** Connect both phones to the same Wi-Fi network. A guest network often blocks phones from seeing each other, so use the main one.
+   **Automatic time.** On both phones, turn on Settings → System → Date & time → *Set time automatically*. If the two clocks differ by more than 5 minutes, every send fails.
 4. **Build and install.** Build with `.\gradlew.bat :app:assembleDebug`, then install on each phone:
    `adb -s <serial> install -r app\build\outputs\apk\debug\app-debug.apk`
 5. **Permissions.** Open SeamShare on each phone and:
@@ -16,20 +17,23 @@ The automated tests cover the rules, but nobody has run the app on a real phone 
    - allow *Draw over other apps*, *Notifications* and *Battery optimisation off*;
    - on Android 17 phones, also allow *Local network*;
    - turn on *SeamShare is on*.
-6. **Logs (optional).** Run `adb -s <serial> logcat -s SeamShare SeamService SeamDiscovery SeamStage SeamPrompt SeamArrival` to see what the app is doing. The logs never show what you copied or sent.
+6. **Logs (optional).** Run `adb -s <serial> logcat -s SeamShare SeamService SeamDiscovery SeamStage SeamPrompt SeamArrival SeamTools SeamInbox` to see what the app is doing. The logs never show what you copied or sent.
 
 ## Task 7: storage, discovery and the background service
 
-- [ ] Within 10 seconds, each phone's *Nearby* list shows the other.
+The *Nearby* section at the bottom of SeamShare's settings screen lists the phones this phone can see, each with `new`, `trusted`, `blocked` or `hidden`. With none it says `No phones found yet`. It is read-only.
+
+- [ ] Within 10 seconds, each phone's *Nearby* list shows the other as `new`.
 - [ ] The notification "SeamShare is on" appears, with a *Turn off* action.
-- [ ] Rename one phone and tap *Save*: the other phone's list shows the new name.
-- [ ] Turn *Visible to new devices* off on one phone: the other shows it as `(hidden)`.
-- [ ] Turn Wi-Fi off on A: within 30 seconds A leaves B's list. Turn it back on: A comes back.
-- [ ] Tap *Turn off* in A's notification: the notification goes, A's switch shows off, and B's list empties.
+- [ ] Rename one phone and tap *Save*: the other phone's *Nearby* list shows the new name.
+- [ ] Turn *Visible to new devices* off on one phone: the other lists it as `hidden` (until they are paired; a trusted phone stays `trusted`).
+- [ ] Turn Wi-Fi off on A: within 30 seconds A leaves B's *Nearby* list. Turn it back on: A comes back.
+- [ ] Tap *Turn off* in A's notification: the notification goes, A's switch shows off, and A leaves B's *Nearby* list.
 - [ ] Turn A on again, then restart A **without opening the app**: the notification comes back after you unlock.
 - [ ] Open the app twice, or flip the switch quickly: there is still only one notification, and nothing crashes.
 - [ ] If you have one, test on a phone with Android 10–13 as well as one with Android 14 or newer. They find each other in different ways.
-- [ ] On an Android 10–13 phone, flip *Visible to new devices* quickly several times: the other phone shows it again within about 15 seconds.
+- [ ] On an Android 10–13 phone, flip *Visible to new devices* quickly several times: the other phone's *Nearby* list shows it again within about 15 seconds.
+- [ ] On Android 13 or newer with notifications not yet allowed, *Allow* next to *Notifications* shows Android's own question. After you refuse it twice, *Allow* opens SeamShare's notification settings instead.
 - [ ] Join a Wi-Fi that has no internet while mobile data is on: the phones still list each other, and sending works.
 - [ ] `adb shell bmgr backupnow dev.seamshare` says the app is not eligible for backup, or that nothing was backed up.
 - [ ] After `adb install -r` of a new build with SeamShare on, the "SeamShare is on" notification comes back without opening the app.
@@ -52,7 +56,7 @@ Send from A to B with the Stage (see Task 10 for how). Lock B first (screen off)
 - [ ] Drag the orb across the middle and let go: it glides to the nearer edge. It cannot go under the status bar or the navigation bar.
 - [ ] Turn SeamShare off and on: the orb comes back at the same edge and height.
 - [ ] Rotate the phone both ways: the orb stays fully on screen, clear of the bars.
-- [ ] With the other phone's SeamShare on, the orb pulses slowly (about every 2 seconds). Turn the other phone's SeamShare off: within 30 seconds the orb dims and stops pulsing.
+- [ ] With the other phone's SeamShare on, the orb lights up and pulses slowly three times (about 6 seconds), then stays lit and still. Turn the other phone's SeamShare off: within 30 seconds the orb dims. Turn it on again: the orb lights up and pulses three times again.
 - [ ] With `adb logcat -s SeamShare` running, a tap prints `orb tap` and a drag prints nothing.
 - [ ] With TalkBack on, the orb reads "SeamShare", and a double-tap opens the Stage.
 - [ ] Open and close the Stage about 10 times: the orb comes back every time.
@@ -87,11 +91,14 @@ Clear SeamShare's data on both phones first (Settings → Apps → SeamShare →
 - [ ] Try again and tap `Always trust`: both phones list each other. B is now a portal on A, and A on B, and sending either way asks nothing.
 - [ ] After clearing data again, tap `Block` on B: A shows `<B> declined`, B lists A as blocked, and further requests from A show nothing on B.
 - [ ] Turn *Visible to new devices* off on B (not paired): B leaves A's branch view within 30 seconds.
-- [ ] Ignore a request for 60 seconds: A shows `No answer`. Trying again at once shows `<B> declined`, with no prompt on B.
+- [ ] Ignore a request for 60 seconds: A shows `No answer`. Trying again at once shows `Try again in a minute`, with no prompt on B.
 - [ ] With B locked, the request arrives as a notification with the three answers. `Just this once` and `Always trust` ask you to unlock first (Android 12 and newer); `Block` works from the lock screen.
 - [ ] Swipe the card or the notification away: A shows `No answer`.
 - [ ] Let B's screen time out while the card is up: the question moves to a notification.
 - [ ] Take away B's *Draw over other apps* permission: requests come as notifications.
+- [ ] With a chat bubble or another app's small floating window on B's screen (not over the card), the card's buttons work.
+- [ ] If another app's window covers the card, tapping a button does nothing and the card says `Another app is covering this — close it or swipe this away`.
+- [ ] After *Always trust*, clear SeamShare's data on B only and set B up again. Send from A to B: A says `<B> no longer trusts this phone — pair again`, and A's Shelf shows the send as `Failed`.
 - [ ] With TalkBack on, each end of the branch reads the phone's name and the action "Share".
 
 ## Task 12: the arrival card
@@ -99,6 +106,8 @@ Clear SeamShare's data on both phones first (Settings → Apps → SeamShare →
 A sends, B receives.
 
 - [ ] With B unlocked inside another app (a scrolling list, say), send a text: a ring opens at the top of B, and a card shows `From <A>`, the text and `Copied`. It goes away after about 6 seconds, and the app underneath can be scrolled and tapped the whole time.
+- [ ] Send a very long text (a few hundred KB, under 1 MB): if B's clipboard does not take it, the card says `Saved to Shelf — too large to copy` instead of `Copied`, and the whole text is in B's Shelf.
+- [ ] Fill B's storage until less than about 200 MB is free, then send a big file: A's send fails, and B has no half-written file.
 - [ ] Send a link: the card shows the site, the address, `Open` and `Copy`. `Open` opens the browser, and `Copy` shows `Copied`.
 - [ ] Send a photo: a thumbnail appears, then the name. A tap opens it in the gallery.
 - [ ] Send three photos as one card: B shows one card with `3 items`, and a tap opens the Shelf.
@@ -124,6 +133,8 @@ After the transfers above:
 - [ ] Tap the notification of a received text: the Stage opens with the Shelf. Close the Shelf and rotate: it stays closed.
 - [ ] With TalkBack on, rows read `Sent` or `Received`, and the actions menu offers `Send again` and `Delete`.
 
+## Task 14 — nothing to check on the phone (rules only)
+
 ## Task 15: tools on the Stage
 
 - [ ] With nothing on the card, `Tools` is dim and does nothing.
@@ -136,12 +147,14 @@ After the transfers above:
 - [ ] An HDR video (most newer phones record HDR) → `Compress video`: the colours of the result look normal, not washed out.
 - [ ] A PDF plus a video → only `Zip` is offered. The zip opens with both inside.
 - [ ] `Save` puts the result in the right SeamShare folder (Pictures, Movies or Download) and sends nothing. `Save` greys out after `Saved`.
-- [ ] Press Back while `Compress video` runs: the tool stops, and the Stage stays open with the original card.
+- [ ] Press Back while `Compress video` runs: the tool stops, and the Stage stays open with the original card. If it says `Stopping…`, a second Back closes the Stage.
+- [ ] `Compress video` works on a big video (over 1 GB) when the phone has a little over 500 MB free.
 - [ ] Press Home while a tool runs, then come back: the original card is there.
 - [ ] While a tool runs, the screen does not turn off by itself.
 - [ ] A password-protected PDF in `Merge PDF` shows `PDF is locked`.
 - [ ] A HEIC photo → `To JPEG` keeps its orientation. A portrait photo → `Compress` stays upright.
-- [ ] On an Android 10–14 phone, share a photo that SeamShare itself saved (gallery → Share → SeamShare): the Stage says `Can't take that file from another app — use + Files`. Sharing several photos where only some are refused keeps the rest and says `Some files couldn't be added — use + Files`.
+- [ ] A photo SeamShare received can be shared back from the gallery (gallery → Share → SeamShare): it is on the card and sends.
+- [ ] With a card already on the Stage, a share that SeamShare cannot take keeps the card and says why.
 
 ## Extra checks
 
@@ -172,3 +185,7 @@ Nobody has checked these on a real phone yet. They are the most likely to go wro
 - HEIC photos.
 - Sending a tool's result to another app (the tools' FileProvider links).
 - The new look: glow, turning rings, particles, and how smooth they are.
+- Sharing into SeamShare on Android 14 and 15 (the checks on who is sharing were removed; shares from the gallery and the Files app should simply work).
+- PDFs locked with a certificate (rather than a password): they should say `PDF is locked`.
+- HDR video in `Compress video`.
+- Phones whose clocks differ by more than 5 minutes: every send fails. Check both phones use automatic time before blaming anything else.

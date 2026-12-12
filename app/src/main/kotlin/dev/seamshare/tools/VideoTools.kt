@@ -53,8 +53,9 @@ internal object VideoTools {
         val names = uniqueFileNames(items.map { outputName(Tool.COMPRESS_VIDEO, listOf(it.meta.name)) })
         return items.mapIndexed { i, item ->
             work.job.ensureActive()
-            // About as big as its input at most, or it is not kept.
-            work.ensureRoom(item.meta.size)
+            // Only the reserve must be free to start: the output is checked as it grows (and is
+            // smaller than its input, or it is not kept), so a big video needs no room for a second copy up front.
+            work.ensureRoom()
             work.progress.item(i, items.size)
             val input = work.contentUri(item) ?: Uri.fromFile(work.localFile(item))
             val (w, h) = dimensions(work, input) ?: throw failed(work.tool)

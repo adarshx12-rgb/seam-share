@@ -10,6 +10,7 @@ import dev.seamshare.overlay.humanSize
 import dev.seamshare.tools.ALREADY_SMALL
 import dev.seamshare.tools.failureText
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -64,6 +65,26 @@ internal class ToolsController(
     /** True while a tool runs: the Stage then takes nothing else. */
     val running: Boolean get() = job?.isActive == true
 
+    private val _active = MutableStateFlow(false)
+
+    /**
+     * True from a tool's start until its job has completely ended, winding down after [cancel]
+     * included: Back stops it while this is true (a second Back during the wind-down is not
+     * swallowed by anything else).
+     */
+    val active: StateFlow<Boolean> = _active.asStateFlow()
+
+    private val _stopping = MutableStateFlow(false)
+
+    /** True after [cancel] until the tool has wound down: the Stage says `Stopping…`. */
+    val stopping: StateFlow<Boolean> = _stopping.asStateFlow()
+
+    /** An error no tool path turned into its failure text: said, never a crash. */
+    private val unexpected = CoroutineExceptionHandler { _, e ->
+        Log.w(TAG, "a tool ended unexpectedly: ${e.javaClass.simpleName}")
+        _message.value = SOMETHING_WRONG
+    }
+
     /**
      * Runs [tool] on the card, if the Stage is idle, no tool runs and [tool] applies. On success the
      * result becomes the card ([take]); if nothing changed the card stays and it says `Already
@@ -75,7 +96,9 @@ internal class ToolsController(
         _message.value = null
         _progress.value = 0f
         val run = runs.incrementAndGet()
-        job = scope.launch {
+        _active.value = true
+        _stopping.value = false
+        val started = scope.launch(unexpected) {
             var out: List<OutItem>? = null
             var taken = false
             try {
@@ -96,11 +119,25 @@ internal class ToolsController(
             } catch (e: Exception) {
                 Log.w(TAG, "a tool failed: ${e.javaClass.simpleName}")
                 _message.value = failureText(tool, e)
+            } catch (e: StackOverflowError) { // from any tool path, not only PdfBox's
+                Log.w(TAG, "a tool failed: ${e.javaClass.simpleName}")
+                _message.value = failureText(tool, e)
+            } catch (e: OutOfMemoryError) {
+                Log.w(TAG, "a tool failed: ${e.javaClass.simpleName}")
+                _message.value = failureText(tool, e)
             } finally {
                 if (run == runs.get()) _progress.value = null
                 // Results nobody took: their files go, here and now (this scope may be cancelled already).
                 val orphans = if (taken) emptyList() else out?.filter { o -> ready.items.none { it === o } }.orEmpty()
                 if (orphans.isNotEmpty()) withContext(NonCancellable + deps.io) { deps.release(orphans) }
+            }
+        }
+        job = started
+        // Registered after `job` is set: a run that already ended clears its state at once.
+        started.invokeOnCompletion {
+            if (job === started) {
+                _active.value = false
+                _stopping.value = false
             }
         }
     }
@@ -114,7 +151,9 @@ internal class ToolsController(
 
     /** Stops a tool under way; the card stays as it was. */
     fun cancel() {
-        job?.cancel()
+        val j = job ?: return
+        if (j.isActive) _stopping.value = true
+        j.cancel()
     }
 
     /** The card was replaced: the last message was about another card. */

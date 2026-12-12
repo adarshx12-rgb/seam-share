@@ -3,6 +3,7 @@ package dev.seamshare.data
 import android.content.Context
 import android.os.Build
 import android.os.Looper
+import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
@@ -14,10 +15,11 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.seamshare.BuildConfig
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
 import java.util.UUID
@@ -31,12 +33,19 @@ data class OrbPosition(val onRight: Boolean, val yFraction: Float)
 
 /**
  * One DataStore per process, as DataStore requires. A corrupt file is replaced with empty
- * preferences (a new device id and default settings) rather than failing every read.
+ * preferences (a new device id and default settings) rather than failing every read; that is
+ * logged, without any id, as other phones will no longer know this one.
  */
 private val Context.seamPrefs: DataStore<Preferences> by preferencesDataStore(
     name = "seamshare",
-    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+    corruptionHandler = ReplaceFileCorruptionHandler {
+        Log.w(APP_TAG, "settings were unreadable and were reset: this phone gets a new device id and must be paired again")
+        emptyPreferences()
+    },
 )
+
+/** The app's own log tag (`adb logcat -s SeamShare`). */
+private const val APP_TAG = "SeamShare"
 
 /** App settings, stored with DataStore. */
 class Prefs(context: Context) {
@@ -84,10 +93,18 @@ class Prefs(context: Context) {
         }
     }
 
-    /** A read error (other than corruption, handled above) shows the defaults instead of failing the flow. */
+    /**
+     * A read error (other than corruption, handled above) is retried with back-off: the flow
+     * neither ends nor shows the defaults (which would, for one, turn SeamShare off).
+     */
     private fun <T> values(read: (Preferences) -> T): Flow<T> =
         store.data
-            .catch { e -> if (e is IOException) emit(emptyPreferences()) else throw e }
+            .retryWhen { e, attempt ->
+                if (e !is IOException) return@retryWhen false
+                Log.w(APP_TAG, "cannot read the settings; trying again: ${e.javaClass.simpleName}")
+                delay(prefsRetryDelayMs(attempt))
+                true
+            }
             .map(read)
             .distinctUntilChanged()
 
@@ -100,6 +117,9 @@ class Prefs(context: Context) {
         val KEY_ORB_Y = floatPreferencesKey("orb_y_fraction")
     }
 }
+
+/** Waits before reading the settings again after the [attempt]th failure (from 0): 1 s, 2 s, 4 s, … up to 30 s. */
+internal fun prefsRetryDelayMs(attempt: Long): Long = minOf(1_000L shl attempt.coerceIn(0, 5).toInt(), 30_000L)
 
 /** Longest device name, in chars; other phones refuse longer names. */
 const val MAX_DEVICE_NAME = 64

@@ -71,7 +71,7 @@ class MediaStoreInboxTest {
         assertEquals("peer-1", row.peerId)
         assertEquals("Pixel", row.peerName)
         assertEquals(5_000L, row.atMs)
-        assertEquals(row, withTimeout(5_000) { arrival.await() })
+        assertEquals(Arrival(row, copied = true), withTimeout(5_000) { arrival.await() })
 
         val clip = clip()
         assertEquals("SeamShare", clip.description.label)
@@ -172,7 +172,7 @@ class MediaStoreInboxTest {
 
     @Test
     fun failedAddsAFailedRowAndDoesNotEmit() = runBlocking {
-        val emitted = mutableListOf<ShelfItem>()
+        val emitted = mutableListOf<Arrival>()
         val watcher = async(start = CoroutineStart.UNDISPATCHED) { inbox.arrivals.collect { emitted += it } }
         inbox.failed(peer, ItemMeta(Kind.FILE, "../../evil name.bin", 2_097_152, "application/octet-stream"))
 
@@ -186,6 +186,27 @@ class MediaStoreInboxTest {
         assertEquals(null, row.text)
         watcher.cancel()
         assertTrue(emitted.isEmpty())
+    }
+
+    @Test
+    fun aFileThatWouldLeaveLessThan200MbFreeIsRefusedBeforeAnythingIsWritten() {
+        Robolectric.setupContentProvider(FakeMediaStore::class.java, MediaStore.AUTHORITY)
+        val free = 1_000L shl 20
+        val tight = MediaStoreInbox(context, shelf, clock, freeBytes = { free })
+        org.junit.Assert.assertThrows(java.io.IOException::class.java) {
+            tight.openFile(peer, ItemMeta(Kind.VIDEO, "big.mp4", free - (200L shl 20) + 1, "video/mp4"))
+        }
+        // Just within the reserve: the file is taken (and given back here).
+        tight.openFile(peer, ItemMeta(Kind.VIDEO, "fits.mp4", free - (200L shl 20), "video/mp4")).abort()
+    }
+
+    @Test
+    fun theReserveRule() {
+        assertTrue(roomFor(0, RECEIVE_RESERVE_BYTES))
+        assertFalse(roomFor(1, RECEIVE_RESERVE_BYTES))
+        assertTrue(roomFor(100, RECEIVE_RESERVE_BYTES + 100))
+        assertFalse(roomFor(0, 0))
+        assertEquals(200L * 1024 * 1024, RECEIVE_RESERVE_BYTES)
     }
 
     @Test

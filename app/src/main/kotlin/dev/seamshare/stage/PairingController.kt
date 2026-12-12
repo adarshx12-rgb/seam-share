@@ -55,6 +55,11 @@ internal class PairingController(
         _notice.value = message
     }
 
+    /** Shows [message] once on the Stage now if it is [present], else when it comes back. */
+    fun sayOrHold(message: String, present: Boolean) {
+        if (present) _notice.value = message else heldNotice = message
+    }
+
     /** The Stage came back to the screen: an outcome held meanwhile is shown. */
     fun stageBack() {
         heldNotice?.let { _notice.value = it; heldNotice = null }

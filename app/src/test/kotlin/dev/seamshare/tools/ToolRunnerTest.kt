@@ -149,6 +149,19 @@ class ToolRunnerTest {
     }
 
     @Test
+    fun aCertificateLockedPdfSaysItIsLocked() {
+        val linkage = assertThrows(ToolFailed::class.java) { pdfBox(Tool.SHRINK_PDF) { throw NoClassDefFoundError("org/bouncycastle/cms/CMSException") } }
+        assertEquals("PDF is locked", linkage.message)
+        val handler = assertThrows(ToolFailed::class.java) {
+            pdfBox(Tool.MERGE_PDF) { throw java.io.IOException("No security handler for filter Adobe.PubSec") }
+        }
+        assertEquals("PDF is locked", handler.message)
+        // Any other I/O failure is not called locked.
+        assertThrows(java.io.IOException::class.java) { pdfBox(Tool.MERGE_PDF) { throw java.io.IOException("Error: End-of-File") } }
+        assertFalse(isLockedPdfFailure(java.io.IOException("Missing root object")))
+    }
+
+    @Test
     fun onlyFoldersInTheToolsRootAreRunFolders() {
         testRunner(context) // sets the root
         val elsewhere = File(context.cacheDir, "other/tools/run").apply { mkdirs() }

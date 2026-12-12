@@ -15,6 +15,7 @@ import dev.seamshare.core.normalizedMime
 import dev.seamshare.core.outputName
 import dev.seamshare.stage.OutItem
 import kotlinx.coroutines.ensureActive
+import java.io.IOException
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -188,8 +189,9 @@ internal object PdfTools {
 
 /**
  * Runs PdfBox work for [tool]: a [StackOverflowError] (a deeply nested or looping PDF) is the
- * tool's failure, not a crash; so is a [LinkageError] (Bouncy Castle is left out of the app, so a
- * PDF locked with a certificate cannot be opened; a password-locked one still says [PDF_LOCKED]).
+ * tool's failure, not a crash. A PDF locked with a certificate says [PDF_LOCKED], like a
+ * password-locked one: PdfBox then fails with a [LinkageError] (Bouncy Castle is left out of the
+ * app) or an [IOException] saying it has no security handler ([isLockedPdfFailure]).
  */
 internal inline fun <T> pdfBox(tool: Tool, block: () -> T): T =
     try {
@@ -197,5 +199,16 @@ internal inline fun <T> pdfBox(tool: Tool, block: () -> T): T =
     } catch (e: StackOverflowError) {
         throw failed(tool)
     } catch (e: LinkageError) {
-        throw failed(tool)
+        throw ToolFailed(PDF_LOCKED)
+    } catch (e: IOException) {
+        if (isLockedPdfFailure(e)) throw ToolFailed(PDF_LOCKED)
+        throw e
     }
+
+/**
+ * Whether [e], thrown by PdfBox while opening a PDF, means it is locked in a way this app cannot
+ * open: no security handler for its encryption (a certificate lock), or the crypto classes it
+ * needs are not in the app.
+ */
+internal fun isLockedPdfFailure(e: Throwable): Boolean =
+    e is LinkageError || (e is IOException && e.message?.contains("security handler", ignoreCase = true) == true)

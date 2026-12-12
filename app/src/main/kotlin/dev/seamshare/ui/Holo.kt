@@ -17,10 +17,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -35,13 +38,15 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlin.math.roundToInt
@@ -122,10 +127,28 @@ internal fun glassOver(under: Color): Color = Holo.Glass.compositeOver(under)
 
 /**
  * Whether looping and decorative animations may run: off when the user turned animations off
- * (developer options or the accessibility "Remove animations"). Read once per composition.
+ * (developer options or the accessibility "Remove animations"). Read again each time the screen
+ * resumes, so a change made in settings meanwhile takes effect on return.
  */
 @Composable
-fun rememberMotion(): Boolean = remember { ValueAnimator.areAnimatorsEnabled() }
+fun rememberMotion(): Boolean {
+    var enabled by remember { mutableStateOf(ValueAnimator.areAnimatorsEnabled()) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) enabled = ValueAnimator.areAnimatorsEnabled()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    return enabled
+}
+
+/**
+ * True where decorative motion (particle drift, ring turns) pauses because real work is under
+ * way (a send or a tool): the Stage provides it. Paused things keep their place.
+ */
+val LocalMotionPaused = compositionLocalOf { false }
 
 /**
  * A slow turn, 0 until 360 degrees, while the screen is started and [enabled]; 0 otherwise.
@@ -271,33 +294,49 @@ fun PortalRing(
     content: @Composable BoxScope.() -> Unit = {},
 ) {
     val lit = if (failed) Holo.Alert else Holo.Cyan
-    val turn by rememberTurn(enabled = !dim && !failed && rememberMotion(), periodMs = Holo.RING_TURN_MS)
+    val turn = rememberTurn(enabled = !dim && !failed && rememberMotion() && !LocalMotionPaused.current, periodMs = Holo.RING_TURN_MS)
+    // Made once per density, not on every frame.
+    val density = LocalDensity.current
+    val strokes = remember(density) { RingStrokes(with(density) { RING_STROKE.toPx() }, with(density) { Holo.GLOW.toPx() }) }
     Box(modifier.size(size), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.size(size)) {
-            val stroke = 3.dp.toPx()
-            val inset = stroke / 2
-            val arcSize = Size(this.size.width - stroke, this.size.height - stroke)
-            val ring = if (dim) Holo.Dim else lit.copy(alpha = 0.45f)
+        // Glow and progress: redrawn only when they change.
+        Canvas(Modifier.size(size).graphicsLayer()) {
+            val inset = strokes.width / 2
+            val arcSize = Size(this.size.width - strokes.width, this.size.height - strokes.width)
             if (!dim) {
                 // The glow: a wide, faint circle under the segments.
-                drawCircle(lit.copy(alpha = 0.12f), radius = this.size.minDimension / 2 - inset, style = Stroke(stroke + 2 * Holo.GLOW.toPx()))
-            }
-            val sweep = 360f / Holo.RING_SEGMENTS - Holo.RING_GAP_DEG
-            rotate(turn) {
-                for (i in 0 until Holo.RING_SEGMENTS) {
-                    drawArc(
-                        ring, startAngle = -90f + i * 360f / Holo.RING_SEGMENTS + Holo.RING_GAP_DEG / 2, sweepAngle = sweep,
-                        useCenter = false, topLeft = Offset(inset, inset), size = arcSize, style = Stroke(stroke),
-                    )
-                }
+                drawCircle(lit.copy(alpha = 0.12f), radius = this.size.minDimension / 2 - inset, style = strokes.glow)
             }
             if (progress != null || failed) {
                 drawArc(
                     color = lit, startAngle = -90f, sweepAngle = 360f * (if (failed) 1f else progress!!.coerceIn(0f, 1f)),
-                    useCenter = false, topLeft = Offset(inset, inset), size = arcSize, style = Stroke(stroke, cap = StrokeCap.Round),
+                    useCenter = false, topLeft = Offset(inset, inset), size = arcSize, style = strokes.round,
+                )
+            }
+        }
+        // The segments, in their own layer: a turn only rotates the layer (read in its block), nothing is redrawn.
+        Canvas(Modifier.size(size).graphicsLayer { rotationZ = turn.value }) {
+            val inset = strokes.width / 2
+            val arcSize = Size(this.size.width - strokes.width, this.size.height - strokes.width)
+            val ring = if (dim) Holo.Dim else lit.copy(alpha = 0.45f)
+            val sweep = 360f / Holo.RING_SEGMENTS - Holo.RING_GAP_DEG
+            for (i in 0 until Holo.RING_SEGMENTS) {
+                drawArc(
+                    ring, startAngle = -90f + i * 360f / Holo.RING_SEGMENTS + Holo.RING_GAP_DEG / 2, sweepAngle = sweep,
+                    useCenter = false, topLeft = Offset(inset, inset), size = arcSize, style = strokes.plain,
                 )
             }
         }
         content()
     }
+}
+
+/** A ring's line width. Its glow reaches [Holo.GLOW] outside the ring's bounds: leave that much room. */
+private val RING_STROKE = 3.dp
+
+/** The ring's strokes for one density, [width] and [glowPx] in px. */
+private class RingStrokes(val width: Float, glowPx: Float) {
+    val plain = Stroke(width)
+    val round = Stroke(width, cap = StrokeCap.Round)
+    val glow = Stroke(width + 2 * glowPx)
 }

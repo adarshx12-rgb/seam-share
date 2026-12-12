@@ -1,5 +1,7 @@
 package dev.seamshare.overlay
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -353,7 +355,7 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
     private fun defaultDisplay(): Display =
         app.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
 
-    /** Draws the orb, tells taps from drags, and pulses while lit and on screen. */
+    /** Draws the orb, tells taps from drags, and pulses a few times each time it lights up (see [orbPulses]). */
     private inner class OrbView(context: Context) : View(context) {
         private val slop = ViewConfiguration.get(context).scaledTouchSlop
         private val glass = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Holo.Glass.toArgb() }
@@ -377,8 +379,12 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
         private var pulse: ValueAnimator? = null
         private var windowShown = false
 
+        /** This lit spell's pulses are done: none until the orb is dimmed and lit again. */
+        private var pulseSpent = false
+
         var dimmed = true
             set(value) {
+                if (field && !value) pulseSpent = false // lit again: it may pulse again
                 field = value
                 refresh()
             }
@@ -462,6 +468,7 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
 
         override fun performClick(): Boolean {
             super.performClick()
+            Log.d(TAG, "orb tap") // nothing more: no content is ever logged
             onTap()
             return true
         }
@@ -498,14 +505,14 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
             refresh()
         }
 
-        /** Pulses only when lit, on screen, the screen is on and animations are on; otherwise sits still. */
+        /** Pulses (see [orbPulses]) only when lit, on screen, the screen is on and animations are on; otherwise sits still. */
         private fun refresh() {
-            val run = !dimmed && screenOn && windowShown && ValueAnimator.areAnimatorsEnabled()
+            val run = orbPulses(lit = !dimmed, onScreen = screenOn && windowShown, ValueAnimator.areAnimatorsEnabled(), pulseSpent)
             if (run && pulse == null) {
                 pulse = ValueAnimator.ofFloat(0f, 1f).apply {
                     duration = PULSE_HALF_MS
                     repeatMode = ValueAnimator.REVERSE
-                    repeatCount = ValueAnimator.INFINITE
+                    repeatCount = pulseRepeatCount(ORB_PULSE_CYCLES) // ends where it started: bright
                     interpolator = AccelerateDecelerateInterpolator()
                     addUpdateListener { a ->
                         val t = a.animatedValue as Float
@@ -513,11 +520,20 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
                         scaleX = 1f - 0.06f * t
                         scaleY = scaleX
                     }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (pulse !== animation) return // cancelled below, not done
+                            pulse = null
+                            pulseSpent = true
+                            refresh()
+                        }
+                    })
                     start()
                 }
             } else if (!run && pulse != null) {
-                pulse?.cancel()
-                pulse = null
+                val stopped = pulse
+                pulse = null // first: its end callback must not count as having pulsed
+                stopped?.cancel()
             }
             if (pulse == null) {
                 alpha = if (dimmed) DIMMED_ALPHA else 1f
@@ -539,3 +555,16 @@ class OrbController(context: Context, private val prefs: Prefs, private val onTa
         const val PULSE_HALF_MS = 1_000L
     }
 }
+
+/** Pulses each time the orb lights up: then it stays still and bright. */
+internal const val ORB_PULSE_CYCLES = 3
+
+/** The `repeatCount` of a REVERSE animator that runs [cycles] whole pulses (each two halves). */
+internal fun pulseRepeatCount(cycles: Int): Int = 2 * cycles - 1
+
+/**
+ * Whether the orb pulses now: [lit], [onScreen] (its window shown and the screen on), with
+ * animations on, and not [spent] (it already pulsed [ORB_PULSE_CYCLES] times since it lit up).
+ */
+internal fun orbPulses(lit: Boolean, onScreen: Boolean, animationsOn: Boolean, spent: Boolean): Boolean =
+    lit && onScreen && animationsOn && !spent

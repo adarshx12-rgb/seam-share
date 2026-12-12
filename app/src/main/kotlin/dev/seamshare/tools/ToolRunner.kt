@@ -114,7 +114,9 @@ class ToolRunner internal constructor(
                     out
                 } catch (e: Throwable) {
                     if (e is CancellationException || !job.isActive) throw (e as? CancellationException ?: CancellationException("cancelled").apply { initCause(e) })
-                    if (e !is Exception && e !is OutOfMemoryError) throw e
+                    // A StackOverflowError or OutOfMemoryError from a hostile or huge input is the
+                    // tool's failure, like any exception; other errors still go up.
+                    if (e !is Exception && e !is OutOfMemoryError && e !is StackOverflowError) throw e
                     // Only the type: a message may name the file.
                     Log.w(TAG, "${tool.name} failed: ${e.javaClass.simpleName}")
                     throw ToolFailed(failureText(tool, e)).apply { if (e !== this) initCause(e) }

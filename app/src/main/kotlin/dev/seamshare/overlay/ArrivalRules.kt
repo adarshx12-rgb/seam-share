@@ -39,7 +39,7 @@ internal data class ArrivalCard(
     val bodyStyle: ArrivalBody,
     /** The link's address, a file's size; null otherwise. One line. */
     val detail: String?,
-    /** `Copied` for text and links (the inbox put them on the clipboard). */
+    /** For text and links: `Copied` when the inbox put them on the clipboard, else [NOT_COPIED]. */
     val caption: String?,
     /** `Open` and `Copy` buttons (links). */
     val linkButtons: Boolean,
@@ -56,14 +56,15 @@ internal data class ArrivalCard(
 /** The longest summary an accessibility service announces, in chars. */
 internal const val MAX_ANNOUNCED_CHARS = 120
 
-internal fun arrivalCard(item: ShelfItem): ArrivalCard {
+/** The card for [item]; [copied]: the inbox did put a text or link on the clipboard (see [arrivalCaption]). */
+internal fun arrivalCard(item: ShelfItem, copied: Boolean = true): ArrivalCard {
     val header = "From ${displayName(item.peerName)}"
     fun announce(summary: String) = "$header: ${cutAt(summary, MAX_ANNOUNCED_CHARS)}"
     return when (item.kind) {
         Kind.TEXT -> {
             val preview = displayText(previewText(item.text.orEmpty()), keepLines = true)
             ArrivalCard(
-                header, preview, ArrivalBody.PREVIEW, detail = null, caption = COPIED, linkButtons = false, copyText = null,
+                header, preview, ArrivalBody.PREVIEW, detail = null, caption = arrivalCaption(copied), linkButtons = false, copyText = null,
                 thumbnail = false, opensOnTap = false, announcement = announce(preview),
             )
         }
@@ -73,7 +74,7 @@ internal fun arrivalCard(item: ShelfItem): ArrivalCard {
             val host = linkHost(link)
             ArrivalCard(
                 header, host ?: url, if (host != null) ArrivalBody.HOST else ArrivalBody.PREVIEW, detail = url.takeIf { host != null },
-                caption = COPIED, linkButtons = true, copyText = link, thumbnail = false, opensOnTap = false, announcement = announce(url),
+                caption = arrivalCaption(copied), linkButtons = true, copyText = link, thumbnail = false, opensOnTap = false, announcement = announce(url),
             )
         }
         Kind.IMAGE, Kind.VIDEO -> ArrivalCard(
@@ -88,6 +89,12 @@ internal fun arrivalCard(item: ShelfItem): ArrivalCard {
 }
 
 internal const val COPIED = "Copied"
+
+/** Said for a received text or link the clipboard did not take: it is still in the Shelf. */
+const val NOT_COPIED = "Saved to Shelf — too large to copy"
+
+/** What a received text or link says under it: `Copied` only when it really was put on the clipboard. */
+fun arrivalCaption(copied: Boolean): String = if (copied) COPIED else NOT_COPIED
 internal const val NO_APP = "No app can open this"
 
 /** The first [MAX_PREVIEW_LINES] lines of [text], at most [MAX_PREVIEW_CHARS] chars (then `…`). */

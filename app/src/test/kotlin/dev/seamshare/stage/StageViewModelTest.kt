@@ -155,9 +155,78 @@ class StageViewModelTest {
         val vm = ready(text("one"), text("two"))
         deps.results += { SendResult.REJECTED }
         vm.sendTo("b")
-        assertEquals(SendPhase.Done("b", anyFailed = true), vm.done())
+        assertEquals(SendPhase.Done("b", anyFailed = true, rejected = true), vm.done())
         assertEquals(listOf(ShelfState.FAILED, ShelfState.OK), deps.rows.map { it.state })
         assertEquals(2, deps.sent.size)
+    }
+
+    @Test
+    fun aTrustedPhoneThatRefusesTheSendIsSaidToNoLongerTrustThisOne() {
+        val vm = ready(text("one"))
+        deps.results += { SendResult.REJECTED }
+        vm.sendTo("b")
+        assertTrue(vm.done().rejected)
+        assertEquals("Bee no longer trusts this phone — pair again", vm.notice.value)
+        assertEquals(listOf(ShelfState.FAILED), deps.rows.map { it.state }) // the Shelf row still says Failed
+    }
+
+    @Test
+    fun theNoLongerTrustsNoticeShowsTheNameSafely() {
+        assertEquals("Unknown device no longer trusts this phone — pair again", noLongerTrusts(" "))
+        assertEquals("a\uFFFDb no longer trusts this phone — pair again", noLongerTrusts("a\u202Eb"))
+    }
+
+    @Test
+    fun aFailureOtherThanARefusalSaysNothingAboutTrust() {
+        val vm = ready(text("one"))
+        deps.results += { SendResult.FAILED }
+        vm.sendTo("b")
+        val done = vm.done()
+        assertTrue(done.anyFailed)
+        assertFalse(done.rejected)
+        assertNull(vm.notice.value)
+    }
+
+    @Test
+    fun aRefusalWhileTheStageIsAwayIsSaidWhenItComesBack() {
+        val vm = ready(text("one"))
+        deps.results += { SendResult.REJECTED }
+        vm.setStagePresent(false)
+        vm.sendTo("b")
+        idleUntil { deps.rows.size == 1 }
+        idleUntil { vm.phase.value == SendPhase.Idle && vm.card.value == Card.None }
+        assertNull(vm.notice.value)
+        vm.setStagePresent(true)
+        assertEquals("Bee no longer trusts this phone — pair again", vm.notice.value)
+    }
+
+    // --- a send that ends while the Stage is away ---
+
+    @Test
+    fun aSendEndingWhileTheStageIsAwayGoesStraightBackToIdle() {
+        val vm = ready(text("one"))
+        val gate = CompletableDeferred<Unit>()
+        deps.gate = gate
+        vm.sendTo("b")
+        idleUntil { vm.phase.value is SendPhase.Sending }
+        vm.setStagePresent(false) // Home during the send
+        gate.complete(Unit)
+        idleUntil { deps.rows.size == 1 }
+        idleUntil { vm.phase.value == SendPhase.Idle }
+        assertEquals(Card.None, vm.card.value)
+        assertEquals(listOf(ShelfState.OK), deps.rows.map { it.state }) // the Shelf row stays
+        assertTrue(vm.acceptsLaunch()) // a later share is taken
+    }
+
+    @Test
+    fun leavingAStageWhoseSendHasEndedMakesItIdle() {
+        val vm = ready(text("one"))
+        vm.sendTo("b")
+        vm.done()
+        vm.setStagePresent(false)
+        assertEquals(SendPhase.Idle, vm.phase.value)
+        assertEquals(Card.None, vm.card.value)
+        assertEquals(1, deps.rows.size)
     }
 
     @Test
@@ -552,6 +621,65 @@ class StageViewModelTest {
         idleUntil { !vm.preparing.value }
         assertEquals(Card.Unreadable("Can't take that file from another app — use + Files"), vm.card.value)
         assertTrue(vm.tools.value.isEmpty())
+    }
+
+    @Test
+    fun aRefusedShareDoesNotReplaceTheCardOnTheStage() {
+        val vm = ready(text("kept"))
+        val card = vm.card.value
+        vm.loadShare { Card.Unreadable(REFUSED_SHARE) }
+        idleUntil { !vm.preparing.value }
+        assertSame(card, vm.card.value)
+        assertEquals(REFUSED_SHARE, vm.notice.value)
+        // On an empty Stage it is said where the card would be, as before.
+        val empty = StageViewModel(deps)
+        empty.loadShare { Card.Unreadable(REFUSED_SHARE) }
+        idleUntil { !empty.preparing.value }
+        assertEquals(Card.Unreadable(REFUSED_SHARE), empty.card.value)
+    }
+
+    @Test
+    fun aShareThatIsReadableStillReplacesTheCard() {
+        val vm = ready(text("old"))
+        val fresh = cardOf(listOf(text("new")))
+        vm.loadShare { fresh }
+        idleUntil { vm.card.value === fresh }
+    }
+
+    // --- failures nothing else handles ---
+
+    @Test
+    fun aRuntimeExceptionFromBuildingACardSaysSomethingWentWrong() {
+        val vm = StageViewModel(deps)
+        vm.load { throw IllegalStateException("boom") }
+        idleUntil { vm.notice.value != null }
+        assertEquals("Something went wrong", vm.notice.value)
+        assertFalse(vm.preparing.value)
+        assertEquals(Card.None, vm.card.value)
+    }
+
+    @Test
+    fun anErrorFromBuildingACardSaysSomethingWentWrong() {
+        val vm = ready(text("kept"))
+        val card = vm.card.value
+        vm.load { throw StackOverflowError() }
+        idleUntil { vm.notice.value != null }
+        assertEquals("Something went wrong", vm.notice.value)
+        assertSame(card, vm.card.value)
+    }
+
+    @Test
+    fun anErrorFromSendAgainSaysSomethingWentWrong() {
+        val vm = StageViewModel(deps)
+        deps.cardsFor["content://docs/x.pdf"] = { throw NoClassDefFoundError("x") }
+        vm.resend(
+            ShelfItem(
+                rowId = 9, direction = Direction.RECEIVED, peerId = "b", peerName = "Bee", kind = Kind.FILE, name = "x.pdf",
+                size = 3, mime = "application/pdf", text = null, uri = "content://docs/x.pdf", state = ShelfState.OK, atMs = 0,
+            ),
+        )
+        idleUntil { vm.notice.value != null }
+        assertEquals("Something went wrong", vm.notice.value)
     }
 
     @Test

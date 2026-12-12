@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.MimeTypeMap
@@ -73,9 +72,8 @@ object CardSource {
         val first = clip.getItemAt(0)
         first.text?.toString()?.let { return cardForText(it) }
         val uri = first.uri?.takeIf(::isContentUri) ?: return Card.None
-        // Any app in front can put a URI there: SeamShare's own documents are refused, as for a
-        // share, and so are media files SeamShare saved (nothing says who put it there).
-        val own = refusedFromOutside(context, caller = null)
+        // Any app in front can put a URI there: SeamShare's own documents are refused, as for a share.
+        val own = ownDocuments(context)
         // Refused silently: only a share says so (the clipboard shows the empty hint).
         if (own(uri)) return Card.None
         val mime = try {
@@ -118,34 +116,6 @@ object CardSource {
         return { uri -> servingAuthority(uri.authority)?.let { known.getOrPut(it) { isOwnAuthority(context, it) } } ?: false }
     }
 
-    /**
-     * What a share or the clipboard may not hand SeamShare: its own documents ([ownDocuments]),
-     * and media files the sender may not read itself ([mediaUriAllowed]: [caller] says what
-     * Android tells of the sender, if anything; media files SeamShare itself saved are refused
-     * unless a full check says the sender can read them).
-     */
-    private fun refusedFromOutside(context: Context, caller: CallerAccess?): (Uri) -> Boolean {
-        val own = ownDocuments(context)
-        return { uri ->
-            own(uri) || (
-                isMediaStoreUri(uri.authority) &&
-                    !mediaUriAllowed(caller?.canRead(uri), caller?.conclusive == true, { mediaOwner(context, uri) }, context.packageName)
-                )
-        }
-    }
-
-    /** The app that owns MediaStore item [uri]; SeamShare's own package when that cannot be told (refused). */
-    private fun mediaOwner(context: Context, uri: Uri): String? =
-        try {
-            context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.OWNER_PACKAGE_NAME), null, null, null)?.use { c ->
-                if (!c.moveToFirst()) return context.packageName
-                val i = c.getColumnIndex(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
-                if (i < 0 || c.isNull(i)) null else c.getString(i)
-            } ?: context.packageName
-        } catch (e: RuntimeException) { // SecurityException: it could not be read anyway
-            context.packageName
-        }
-
     private fun isOwnAuthority(context: Context, authority: String): Boolean =
         try {
             context.packageManager.resolveContentProvider(authority, 0)?.packageName == context.packageName
@@ -155,14 +125,14 @@ object CardSource {
 
     /**
      * `ACTION_SEND` (a `content:` stream, else the text), `ACTION_SEND_MULTIPLE` (streams) and
-     * `PROCESS_TEXT`; anything else is [Card.None]. SeamShare's own documents are refused, and so
-     * are media files the sender may not read itself ([caller]: what Android says about the
-     * sender, if anything; see [refusedFromOutside]). A refusal is said: [REFUSED_SHARE] when
-     * nothing was taken, [SOME_REFUSED] under a card that keeps the rest.
+     * `PROCESS_TEXT`; anything else is [Card.None]. SeamShare's own documents are refused
+     * ([ownDocuments]; a MediaStore file is not one of them, even one SeamShare received and
+     * saved). A refusal is said: [REFUSED_SHARE] when nothing was taken, [SOME_REFUSED] under a
+     * card that keeps the rest.
      */
-    fun fromShareIntent(context: Context, intent: Intent, caller: CallerAccess? = null): Card =
+    fun fromShareIntent(context: Context, intent: Intent): Card =
         try {
-            val own = refusedFromOutside(context, caller)
+            val own = ownDocuments(context)
             when (intent.action) {
                 Intent.ACTION_SEND -> {
                     val stream = intent.uriExtra(Intent.EXTRA_STREAM)?.takeIf(::isContentUri)
@@ -204,10 +174,10 @@ object CardSource {
             val kind = kindForMime(mime)
             if (size != null) {
                 resolver.openAssetFileDescriptor(uri, "r")?.close() ?: return Read.Failed(shownName) // can it be opened at all?
-                Read.Ok(OutItem(ItemMeta(kind, name, size, mime), ItemBody.Stream(UriSource(resolver, uri)), null, uri.toString()))
+                Read.Ok(OutItem(ItemMeta(kind, sanitizeFileName(name), size, mime), ItemBody.Stream(UriSource(resolver, uri)), null, uri.toString()))
             } else {
                 val copy = OutgoingCache.copy(context, resolver, uri) ?: return Read.Failed(shownName)
-                Read.Ok(OutItem(ItemMeta(kind, name, copy.length(), mime), ItemBody.Stream(CachedFile(copy)), null, uri.toString()))
+                Read.Ok(OutItem(ItemMeta(kind, sanitizeFileName(name), copy.length(), mime), ItemBody.Stream(CachedFile(copy)), null, uri.toString()))
             }
         } catch (e: Exception) { // SecurityException, FileNotFoundException, IllegalArgumentException, …
             // Only the type: messages often name the document, which may come from the clipboard.
@@ -238,36 +208,7 @@ object CardSource {
     private const val TAG = "SeamStage"
 }
 
-/**
- * What Android says about the app that launched the Stage (see [dev.seamshare.stage.StageActivity]):
- * [canRead] is whether it could read a URI itself (null when that cannot be told). [conclusive]
- * only for Android 15+'s full check (`ComponentCaller.checkContentUriPermission`); Android 14's
- * `Context.checkUriPermission` by uid is shallow (it may say yes for any MediaStore item), so a
- * "yes" from it does not settle anything.
- */
-class CallerAccess(val conclusive: Boolean, private val check: (Uri) -> Boolean?) {
-    fun canRead(uri: Uri): Boolean? = check(uri)
-}
-
-/** Whether [authority] (as in a `content:` URI) is MediaStore's, `userId@` prefix or not. */
-internal fun isMediaStoreUri(authority: String?): Boolean = servingAuthority(authority) == MediaStore.AUTHORITY
-
-/**
- * Whether a MediaStore URI handed over by a share or the clipboard may be read (a confused
- * deputy otherwise: an app with no access to a photo could have SeamShare, which owns the files
- * it received, read it out). The sender's access ([callerCanRead], when Android tells) only ever
- * tightens: a "no" refuses; a "yes" lets the file through only from a [conclusive] check.
- * Otherwise a file owned by SeamShare itself ([ownerPackage] == [ownPackage]) is refused and any
- * other is read (SeamShare can read it only with a grant from the sender).
- */
-internal fun mediaUriAllowed(callerCanRead: Boolean?, conclusive: Boolean, ownerPackage: () -> String?, ownPackage: String): Boolean =
-    when {
-        callerCanRead == false -> false
-        callerCanRead == true && conclusive -> true
-        else -> ownerPackage() != ownPackage
-    }
-
-/** Said when a share's file may not be taken (SeamShare's own, or one the sender may not read). */
+/** Said when a share's file may not be taken (one of SeamShare's own documents). */
 const val REFUSED_SHARE = "Can't take that file from another app — use + Files"
 
 /** Said under a card when some of a share's files may not be taken. */

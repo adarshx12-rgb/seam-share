@@ -1,19 +1,16 @@
 package dev.seamshare.stage
 
 import android.app.ActivityManager
-import android.app.ComponentCaller
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -23,7 +20,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.annotation.RequiresApi
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -58,7 +54,7 @@ class StageActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // A fresh launch, or one restored after process death (a new view model that has nothing):
         // the launching intent supplies the card, so a restored share is not lost to the clipboard.
-        val shelfExtra = if (savedInstanceState == null || vm.isUntouched()) accept(intent, initialCallerAccess()) else false
+        val shelfExtra = if (savedInstanceState == null || vm.isUntouched()) accept(intent) else false
         // EXTRA_OPEN_SHELF opens the Shelf once: a restored Stage keeps the sheet as the user left it.
         showShelf = shelfOpenOnCreate(shelfExtra, savedInstanceState?.takeIf { it.containsKey(KEY_SHELF) }?.getBoolean(KEY_SHELF))
         savedInstanceState?.let { pickerOpen = it.getBoolean(KEY_PICKER) }
@@ -85,18 +81,8 @@ class StageActivity : ComponentActivity() {
         }
     }
 
-    /** Who sent the new intent (Android 15+), for [onNewIntent]. */
-    private var newIntentCaller: CallerAccess? = null
-
-    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
-    override fun onNewIntent(intent: Intent, caller: ComponentCaller) {
-        newIntentCaller = componentCallerAccess(caller)
-        super.onNewIntent(intent, caller) // calls onNewIntent(intent)
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        val caller = newIntentCaller.also { newIntentCaller = null }
         if (!vm.acceptsLaunch()) {
             // A send under way keeps its card; a pairing wait or a tool says `Busy`, and a Shelf
             // asked for opens when the Stage is idle.
@@ -105,42 +91,8 @@ class StageActivity : ComponentActivity() {
         }
         setIntent(intent)
         vm.launchAccepted() // a Shelf asked for by an earlier, refused launch is no longer wanted
-        showShelf = accept(intent, caller)
+        showShelf = accept(intent)
     }
-
-    /**
-     * What Android says about the app that launched the Stage: on Android 15+ whether it could
-     * read a URI itself (a full check); on Android 14 a shallow check by uid, if it chose to share
-     * its identity, which can only refuse (see [CallerAccess.conclusive]); else nothing.
-     */
-    private fun initialCallerAccess(): CallerAccess? = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM -> componentCallerAccess(initialCaller)
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
-            val uid = launchedFromUid
-            if (uid == Process.INVALID_UID || uid == Process.myUid()) {
-                null
-            } else {
-                val app = applicationContext
-                // The sender's pid is not public; the check goes by uid (only the system's own pid is special).
-                // Shallow: MediaProvider may answer "granted" for any uid, so the owner rule still applies.
-                CallerAccess(conclusive = false) { uri ->
-                    app.checkUriPermission(uri, NO_PID, uid, Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
-                }
-            }
-        }
-        else -> null
-    }
-
-    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
-    private fun componentCallerAccess(caller: ComponentCaller): CallerAccess =
-        CallerAccess(conclusive = true) { uri ->
-            try {
-                caller.checkContentUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
-            } catch (e: RuntimeException) { // a URI the intent did not carry, or the caller is gone: cannot tell
-                Log.w(TAG, "cannot check the sender's access: ${e.javaClass.simpleName}")
-                null
-            }
-        }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -253,13 +205,13 @@ class StageActivity : ComponentActivity() {
      * A share or selected text supplies the card; any other launch reads the clipboard on focus.
      * Returns whether the launch asks for the Shelf ([EXTRA_OPEN_SHELF]).
      */
-    private fun accept(intent: Intent, caller: CallerAccess?): Boolean {
+    private fun accept(intent: Intent): Boolean {
         val openShelf = openShelfExtra(intent)
         if (intent.action in SHARE_ACTIONS) {
             vm.clipboardWanted = false
             val app = applicationContext
             val share = Intent(intent)
-            vm.load { CardSource.fromShareIntent(app, share, caller) }
+            vm.loadShare { CardSource.fromShareIntent(app, share) }
         } else {
             vm.clipboardWanted = true
         }
@@ -281,7 +233,6 @@ class StageActivity : ComponentActivity() {
         private const val KEY_SHELF = "shelf"
         private const val KEY_PICKER = "picker"
         private const val TAG = "SeamStage"
-        private const val NO_PID = 0
         private val SHARE_ACTIONS = setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE, Intent.ACTION_PROCESS_TEXT)
 
         /** Opens the Stage from outside an activity (the orb, a notification). */

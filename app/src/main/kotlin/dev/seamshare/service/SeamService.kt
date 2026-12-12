@@ -22,6 +22,7 @@ import dev.seamshare.R
 import dev.seamshare.core.PairDecision
 import dev.seamshare.core.PairPrompter
 import dev.seamshare.core.PeerInfo
+import dev.seamshare.core.PeerStatus
 import dev.seamshare.core.SeamServer
 import dev.seamshare.inbox.ArrivalNotifier
 import dev.seamshare.net.NearbyDevice
@@ -193,14 +194,25 @@ class SeamService : Service() {
         s.launch(Dispatchers.IO) {
             graph.discovery.devices.collect(::renameKnown)
         }
+        s.launch(Dispatchers.IO) {
+            // Discovery keeps trusted phones first when there are too many to follow.
+            val discovery = graph.discovery
+            graph.trust.observe()
+                .retryWhen { e, _ ->
+                    Log.w(TAG, "cannot follow trusted phones for discovery; retrying", e)
+                    delay(ORB_RETRY_MS)
+                    true
+                }
+                .collect { peers -> discovery.trustedIds = peers.filter { it.status == PeerStatus.TRUSTED }.mapTo(HashSet()) { it.id } }
+        }
         s.launch(Dispatchers.IO) { graph.inbox.deleteStalePending() }
         val notifier = ArrivalNotifier(this)
         val overlay = ArrivalOverlay(this)
         arrivalOverlay = overlay
         s.launch(Dispatchers.IO) {
             // In use: the arrival overlay; away, or if the overlay cannot show: a notification.
-            graph.inbox.arrivals.collect { item ->
-                deliverArrival(notifier::phoneIsAway, { withContext(Dispatchers.Main) { overlay.show(item) } }) { notifier.show(item) }
+            graph.inbox.arrivals.collect { (item, copied) ->
+                deliverArrival(notifier::phoneIsAway, { withContext(Dispatchers.Main) { overlay.show(item, copied) } }) { notifier.show(item, copied) }
             }
         }
         s.launch(Dispatchers.IO) { OutgoingCache.sweep(this@SeamService) } // copies left by an earlier process
